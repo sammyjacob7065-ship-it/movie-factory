@@ -1,1 +1,59 @@
+name: Marble Song
 
+on:
+  workflow_dispatch:
+    inputs:
+      song:
+        description: 'Song id (leave empty = random)'
+        required: false
+        default: ''
+        type: string
+      tg_token:
+        description: 'Telegram bot token'
+        required: false
+        default: ''
+        type: string
+      tg_chat:
+        description: 'Telegram chat id'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: marble-song
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Make sure ffmpeg is there
+        run: |
+          command -v ffmpeg >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y --no-install-recommends ffmpeg; }
+          ffmpeg -version | head -1
+      - name: Install Python packages
+        run: pip install --quiet numpy opencv-python-headless pillow requests
+      - name: Download fonts
+        run: |
+          mkdir -p scripts/marble/fonts
+          G=https://raw.githubusercontent.com/google/fonts/main/ofl/poppins
+          for f in Poppins-Bold.ttf Poppins-SemiBold.ttf Poppins-Light.ttf; do
+            [ -s scripts/marble/fonts/$f ] || curl -fsSL --retry 3 -o scripts/marble/fonts/$f $G/$f || echo "font $f missing, fallback used"
+          done
+      - name: Make and upload the song video
+        env:
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_BUCKET: ${{ secrets.SUPABASE_BUCKET }}
+          TG_TOKEN: ${{ inputs.tg_token }}
+          TG_CHAT: ${{ inputs.tg_chat }}
+        run: python scripts/marble/run_song.py "${{ inputs.song }}"
+      - name: Tell Telegram if it crashed
+        if: failure()
+        run: |
+          [ -n "${{ inputs.tg_token }}" ] && curl -s "https://api.telegram.org/bot${{ inputs.tg_token }}/sendMessage" --data-urlencode "chat_id=${{ inputs.tg_chat }}" --data-urlencode "text=⚠️ Channel A song job crashed. Open https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null || true
