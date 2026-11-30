@@ -94,6 +94,11 @@ MUSIC_VOLUME = 5          # before ducking; it dips automatically under the voic
 VIDEO_CRF = 20              # lower = better quality, bigger file (v69: was 23)
 VIDEO_MAXRATE = "6M"        # caps file size (v69: was 3M, which made long films soft)
 CLIP_AUDIO_VOLUME = 0.5     # v142: how loud a clip's OWN sound (game sounds, or the video model's effects) is under the voice. 0.5 = as before; try 0.3 if the model's sound is too loud
+NATIVE_VOICE_DIALOGUE = True   # v143: a scene where people TALK keeps the video model's own voices and mouths (your Abeo voice is only used for NARRATOR lines). The scene lasts as long as its clip.
+CLIP_TRIM_START = True         # v143: cut the quiet first moment of a talking clip (the model waits 1 to 2 seconds before it starts) so the talk flows
+CLIP_TRIM_PAD = 0.20           # seconds kept before the first word
+CLIP_TRIM_MAX = 3.0            # never cut more than this
+CLIP_TRIM_NOISE = "-35dB"      # below this loudness counts as silence
 CLIP_FILL_MODE = "hold"     # clip shorter than the scene's voice: "hold" its last frame (v64: never "loop" - looping made an action play twice)
 
 # ---- YOUTUBE THUMBNAIL (edit here) ----
@@ -4348,16 +4353,48 @@ def build_segment(scene_index, image_path, audio_path, duration, sub_text, tmp, 
     ])
 
 
-def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, tmp, segment_path, next_frame=None):
+def is_continuous_scene(scene):
+    """The script says this scene continues the exact last frame of the scene before (TRANSITION: continuous / CONTINUOUS: yes)."""
+    try:
+        t = _scene_field(scene, ("transition", "transition_out", "transition_text", "transition_note")) or ""
+    except Exception:
+        t = ""
+    return bool(re.search(r"^\s*(yes|true|on)\s*$|continu", str(t), re.I))
+
+
+def clip_has_audio_stream(path):
+    try:
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", path], capture_output=True, text=True)
+        return "audio" in (pr.stdout or "")
+    except Exception:
+        return False
+
+
+def clip_speech_start(path):
+    """Seconds of quiet at the start of a clip, minus a small pad (0 if the sound starts at once or cannot be measured)."""
+    try:
+        pr = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-vn", "-af", f"silencedetect=noise={CLIP_TRIM_NOISE}:d=0.3", "-f", "null", "-"],
+                            capture_output=True, text=True)
+        txt = pr.stderr or ""
+        st = re.search(r"silence_start:\s*(-?[0-9.]+)", txt)
+        en = re.search(r"silence_end:\s*([0-9.]+)", txt)
+        if st and en and float(st.group(1)) <= 0.08:
+            return max(0.0, min(float(en.group(1)) - CLIP_TRIM_PAD, CLIP_TRIM_MAX))
+    except Exception as e:
+        print(f"::warning::speech start not measured ({e})")
+    return 0.0
+
+
+def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, tmp, segment_path, next_frame=None, native=False, trim=0.0):
     """One scene from an animated clip: the clip is fitted to the 9:16 frame on a blurred
     copy of itself (same look as the stills), then subtitles + fades + the scene's voice.
     A clip shorter than the narration is looped (or its last frame is held); a longer one is cut."""
-    clip_dur = probe_duration(clip_path)
+    clip_dur = max(probe_duration(clip_path) - trim, 0.5)
     fade_out_start = max(duration - FADE_SECONDS, 0)
     short = clip_dur < duration
 
     ratio = 1.0
-    if clip_dur > 0 and clip_dur < duration and CLIP_FILL_MODE == "hold":
+    if clip_dur > 0 and clip_dur < duration and CLIP_FILL_MODE == "hold" and not native:
         ratio = min(CLIP_MAX_STRETCH, duration / clip_dur)
     clip_dur = clip_dur * ratio
     short = clip_dur < duration - 0.02
@@ -4411,6 +4448,8 @@ def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, t
     cmd = ["ffmpeg", "-y"]
     if short and CLIP_FILL_MODE != "hold":
         cmd += ["-stream_loop", "-1"]
+    if trim > 0.02:
+        cmd += ["-ss", f"{trim:.3f}"]          # v143: skip the quiet start of the clip
     cmd += [
         "-i", clip_path,
         "-i", audio_path,
@@ -4424,7 +4463,11 @@ def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, t
         clip_has_audio = "audio" in (_pr.stdout or "")
     except Exception:
         clip_has_audio = False
-    if clip_has_audio:
+    if native and clip_has_audio:
+        # v143: the clip's own voices and sounds ARE the scene sound (full volume); the TTS file is not used here
+        fc += ";[0:a]aresample=44100,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.02,apad[aout]"
+        cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
+    elif clip_has_audio:
         fc += f";[1:a]{af}[va];[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={CLIP_AUDIO_VOLUME},apad[sa];[va][sa]amix=inputs=2:duration=first:normalize=0[aout]"
         cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
     else:
@@ -5286,8 +5329,15 @@ def main():
                         clip_path = os.path.join(tmp, f"s{scene_num}_clip.mp4")
                         if not os.path.exists(clip_path):
                             download(clip_url, clip_path)
+                        native, trim = False, 0.0
+                        if NATIVE_VOICE_DIALOGUE and sub_lines and all(l["speaker"] != "NARRATOR" for l in sub_lines) and clip_has_audio_stream(clip_path):
+                            native = True
+                            trim = clip_speech_start(clip_path) if CLIP_TRIM_START else 0.0
+                            duration = max(probe_duration(clip_path) - trim, 0.5) + CLIP_SCENE_TAIL_SECONDS
+                            CAPTION_TIMING.pop(f"c{i:03d}", None)          # the words are timed by the model's voice now, not by the TTS file
+                            print(f"scene {scene_num}: talking scene - the clip's own voices are used (cut {trim:.2f}s of quiet start)")
                         next_frame = None
-                        if CLIP_JOIN_BLEND > 0 and i + 1 < len(scenes) and int(scene_num) not in game_len:
+                        if CLIP_JOIN_BLEND > 0 and i + 1 < len(scenes) and int(scene_num) not in game_len and not is_continuous_scene(scenes[i + 1]):
                             try:
                                 nn = int(scenes[i + 1]["scene_number"])
                                 nurl = clip_by_scene.get(nn)
@@ -5302,7 +5352,7 @@ def main():
                             except Exception as e:
                                 print(f"::warning::scene {scene_num}: soft join skipped ({e})")
                                 next_frame = None
-                        build_clip_segment(i, clip_path, scene_audio_path, duration, sub_text, tmp, segment_path, next_frame)
+                        build_clip_segment(i, clip_path, scene_audio_path, duration, sub_text, tmp, segment_path, next_frame, native, trim)
                         built = True
                         print(f"scene {scene_num}: built from the animated clip")
                     except Exception as e:
