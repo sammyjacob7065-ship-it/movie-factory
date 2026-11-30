@@ -93,6 +93,7 @@ MUSIC_PATH = "assets/music/default.mp3"
 MUSIC_VOLUME = 5          # before ducking; it dips automatically under the voice (was 0.25: too quiet)
 VIDEO_CRF = 20              # lower = better quality, bigger file (v69: was 23)
 VIDEO_MAXRATE = "6M"        # caps file size (v69: was 3M, which made long films soft)
+CLIP_AUDIO_VOLUME = 0.5     # v142: how loud a clip's OWN sound (game sounds, or the video model's effects) is under the voice. 0.5 = as before; try 0.3 if the model's sound is too loud
 CLIP_FILL_MODE = "hold"     # clip shorter than the scene's voice: "hold" its last frame (v64: never "loop" - looping made an action play twice)
 
 # ---- YOUTUBE THUMBNAIL (edit here) ----
@@ -4424,7 +4425,7 @@ def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, t
     except Exception:
         clip_has_audio = False
     if clip_has_audio:
-        fc += f";[1:a]{af}[va];[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=0.5,apad[sa];[va][sa]amix=inputs=2:duration=first:normalize=0[aout]"
+        fc += f";[1:a]{af}[va];[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={CLIP_AUDIO_VOLUME},apad[sa];[va][sa]amix=inputs=2:duration=first:normalize=0[aout]"
         cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
     else:
         cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a", "-af", af]
