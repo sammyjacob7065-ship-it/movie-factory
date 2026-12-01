@@ -94,6 +94,7 @@ MUSIC_VOLUME = 5          # before ducking; it dips automatically under the voic
 VIDEO_CRF = 20              # lower = better quality, bigger file (v69: was 23)
 VIDEO_MAXRATE = "6M"        # caps file size (v69: was 3M, which made long films soft)
 CLIP_AUDIO_VOLUME = 0.5     # v142: how loud a clip's OWN sound (game sounds, or the video model's effects) is under the voice. 0.5 = as before; try 0.3 if the model's sound is too loud
+SHOW_SPEAKER_NAME = False      # v144: False = captions show only the spoken words (no 'Tunde:' / 'Kemi:' in front)
 NATIVE_VOICE_DIALOGUE = True   # v143: a scene where people TALK keeps the video model's own voices and mouths (your Abeo voice is only used for NARRATOR lines). The scene lasts as long as its clip.
 CLIP_TRIM_START = True         # v143: cut the quiet first moment of a talking clip (the model waits 1 to 2 seconds before it starts) so the talk flows
 CLIP_TRIM_PAD = 0.20           # seconds kept before the first word
@@ -5260,7 +5261,7 @@ def main():
 
                 sub_lines = lines_by_scene.get(scene_num, [])
                 sub_text = " ".join(
-                    l["text"] if l["speaker"] == "NARRATOR" else f'{l["speaker"].title()}: {l["text"]}'
+                    l["text"] if (l["speaker"] == "NARRATOR" or not SHOW_SPEAKER_NAME) else f'{l["speaker"].title()}: {l["text"]}'
                     for l in sub_lines
                 )
                 if int(scene_num) in game_len and clip_by_scene.get(int(scene_num)):
@@ -5270,7 +5271,7 @@ def main():
 
                 # v67: real word times of this scene's voice, for the yellow box
                 if SUBTITLES and SHORTS_CAPTIONS and HEIGHT > WIDTH and audio_parts:
-                    pres = [([] if l["speaker"] == "NARRATOR" else f'{l["speaker"].title()}:'.split()) for l in sub_lines]
+                    pres = [([] if (l["speaker"] == "NARRATOR" or not SHOW_SPEAKER_NAME) else f'{l["speaker"].title()}:'.split()) for l in sub_lines]
                     if len(audio_parts) == len(sub_lines):
                         blocks = [(p, pr, l["text"]) for p, pr, l in zip(audio_parts, pres, sub_lines)]
                     else:
