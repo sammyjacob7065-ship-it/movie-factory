@@ -78,7 +78,7 @@ WATERMARK_POSITION = "top-right"    # top-right, top-left, bottom-right, bottom-
 WATERMARK_CENTER_FOR_WIDE = True    # v80: horizontal (16:9) films get the mark in the MIDDLE, harder to crop out; vertical films keep the position above
 WATERMARK_CENTER_SIZE = 0.075       # letter height of the middle mark (share of the short side)
 WATERMARK_CENTER_OPACITY = 0.20     # see-through, so it does not hide the picture but cannot be cropped out
-SFX_ENABLED = True          # the film's sound effects (planned from the script by the "sound supervisor" in n8n) are mixed in
+SFX_ENABLED = False         # sound effects are OFF: the sound-effect stage is removed from the workflow
 SFX_ONCE_REL_DB = -7.0      # loudness of a single event (explosion, door slam) compared with the narration
 SFX_REPEAT_REL_DB = -10.0   # repeated hits (fight blows, sword clashes, knocks)
 SFX_BED_REL_DB = -16.0      # continuous beds (engine, footsteps, rain, crowd) sit well under the voice
@@ -103,8 +103,8 @@ CLIP_TRIM_NOISE = "-35dB"      # below this loudness counts as silence
 # v145: the video model sometimes INVENTS extra words (before, after or instead of the script). Three guards:
 CLIP_MIX_NON_GAME_SOUND = False   # True = the clip's own sound is mixed under the narrator in non-talking scenes. False = only the narrator is heard (no invented words). Game clips always keep their sounds.
 NATIVE_CUT_AFTER_SPEECH = True    # talking scene: the clip's sound ends shortly after the script's last word (words / NATIVE_WORDS_PER_SEC + margin), so words made up at the end are never heard
-NATIVE_WORDS_PER_SEC = 2.0        # slowest speaking speed the cut allows (the model speaks about 2.5 to 3 words per second)
-NATIVE_CUT_MARGIN = 0.9           # seconds kept after the last expected word
+NATIVE_WORDS_PER_SEC = 1.6        # slowest speaking speed the cut allows (the model speaks about 2 to 3 words per second, and pauses between phrases)
+NATIVE_CUT_MARGIN = 1.3           # seconds kept after the last expected word
 CLIP_FILL_MODE = "hold"     # clip shorter than the scene's voice: "hold" its last frame (v64: never "loop" - looping made an action play twice)
 
 # ---- YOUTUBE THUMBNAIL (edit here) ----
@@ -5342,7 +5342,7 @@ def main():
                             duration = max(probe_duration(clip_path) - trim, 0.5) + CLIP_SCENE_TAIL_SECONDS
                             if NATIVE_CUT_AFTER_SPEECH:
                                 _nw = len(" ".join(str(l.get("text") or "") for l in sub_lines).split())
-                                _cap = _nw / NATIVE_WORDS_PER_SEC + NATIVE_CUT_MARGIN
+                                _cap = _nw / NATIVE_WORDS_PER_SEC + NATIVE_CUT_MARGIN + (0.0 if trim > 0.02 else 1.5)   # no start trim measured = the model may still be in its quiet start
                                 if _nw and _cap + 0.3 < duration:
                                     print(f"scene {scene_num}: clip sound cut after the last expected word ({duration:.1f}s -> {_cap:.1f}s, {_nw} words)")
                                     duration = _cap
