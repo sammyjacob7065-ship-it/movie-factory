@@ -100,6 +100,11 @@ CLIP_TRIM_START = True         # v143: cut the quiet first moment of a talking c
 CLIP_TRIM_PAD = 0.20           # seconds kept before the first word
 CLIP_TRIM_MAX = 3.0            # never cut more than this
 CLIP_TRIM_NOISE = "-35dB"      # below this loudness counts as silence
+# v145: the video model sometimes INVENTS extra words (before, after or instead of the script). Three guards:
+CLIP_MIX_NON_GAME_SOUND = False   # True = the clip's own sound is mixed under the narrator in non-talking scenes. False = only the narrator is heard (no invented words). Game clips always keep their sounds.
+NATIVE_CUT_AFTER_SPEECH = True    # talking scene: the clip's sound ends shortly after the script's last word (words / NATIVE_WORDS_PER_SEC + margin), so words made up at the end are never heard
+NATIVE_WORDS_PER_SEC = 2.0        # slowest speaking speed the cut allows (the model speaks about 2.5 to 3 words per second)
+NATIVE_CUT_MARGIN = 0.9           # seconds kept after the last expected word
 CLIP_FILL_MODE = "hold"     # clip shorter than the scene's voice: "hold" its last frame (v64: never "loop" - looping made an action play twice)
 
 # ---- YOUTUBE THUMBNAIL (edit here) ----
@@ -4386,7 +4391,7 @@ def clip_speech_start(path):
     return 0.0
 
 
-def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, tmp, segment_path, next_frame=None, native=False, trim=0.0):
+def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, tmp, segment_path, next_frame=None, native=False, trim=0.0, mix_sound=True):
     """One scene from an animated clip: the clip is fitted to the 9:16 frame on a blurred
     copy of itself (same look as the stills), then subtitles + fades + the scene's voice.
     A clip shorter than the narration is looped (or its last frame is held); a longer one is cut."""
@@ -4466,9 +4471,9 @@ def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, t
         clip_has_audio = False
     if native and clip_has_audio:
         # v143: the clip's own voices and sounds ARE the scene sound (full volume); the TTS file is not used here
-        fc += ";[0:a]aresample=44100,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.02,apad[aout]"
+        fc += f";[0:a]aresample=44100,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.02,afade=t=out:st={max(duration - 0.15, 0):.3f}:d=0.15,apad[aout]"
         cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
-    elif clip_has_audio:
+    elif clip_has_audio and mix_sound:
         fc += f";[1:a]{af}[va];[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={CLIP_AUDIO_VOLUME},apad[sa];[va][sa]amix=inputs=2:duration=first:normalize=0[aout]"
         cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
     else:
@@ -5335,10 +5340,16 @@ def main():
                             native = True
                             trim = clip_speech_start(clip_path) if CLIP_TRIM_START else 0.0
                             duration = max(probe_duration(clip_path) - trim, 0.5) + CLIP_SCENE_TAIL_SECONDS
+                            if NATIVE_CUT_AFTER_SPEECH:
+                                _nw = len(" ".join(str(l.get("text") or "") for l in sub_lines).split())
+                                _cap = _nw / NATIVE_WORDS_PER_SEC + NATIVE_CUT_MARGIN
+                                if _nw and _cap + 0.3 < duration:
+                                    print(f"scene {scene_num}: clip sound cut after the last expected word ({duration:.1f}s -> {_cap:.1f}s, {_nw} words)")
+                                    duration = _cap
                             CAPTION_TIMING.pop(f"c{i:03d}", None)          # the words are timed by the model's voice now, not by the TTS file
                             print(f"scene {scene_num}: talking scene - the clip's own voices are used (cut {trim:.2f}s of quiet start)")
                         next_frame = None
-                        if CLIP_JOIN_BLEND > 0 and i + 1 < len(scenes) and int(scene_num) not in game_len and not is_continuous_scene(scenes[i + 1]):
+                        if CLIP_JOIN_BLEND > 0 and i + 1 < len(scenes) and int(scene_num) not in game_len:
                             try:
                                 nn = int(scenes[i + 1]["scene_number"])
                                 nurl = clip_by_scene.get(nn)
@@ -5347,13 +5358,17 @@ def main():
                                     if not os.path.exists(npath):
                                         download(nurl, npath)
                                     nf = os.path.join(tmp, f"s{nn}_first.png")
-                                    run(["ffmpeg", "-y", "-i", npath, "-frames:v", "1", nf])
+                                    _nl = lines_by_scene.get(scenes[i + 1]["scene_number"], [])
+                                    _nt = 0.0
+                                    if NATIVE_VOICE_DIALOGUE and _nl and all(l["speaker"] != "NARRATOR" for l in _nl) and clip_has_audio_stream(npath):
+                                        _nt = clip_speech_start(npath) if CLIP_TRIM_START else 0.0
+                                    run(["ffmpeg", "-y", "-ss", f"{_nt:.3f}", "-i", npath, "-frames:v", "1", nf])
                                     if os.path.exists(nf):
                                         next_frame = nf
                             except Exception as e:
                                 print(f"::warning::scene {scene_num}: soft join skipped ({e})")
                                 next_frame = None
-                        build_clip_segment(i, clip_path, scene_audio_path, duration, sub_text, tmp, segment_path, next_frame, native, trim)
+                        build_clip_segment(i, clip_path, scene_audio_path, duration, sub_text, tmp, segment_path, next_frame, native, trim, mix_sound=(CLIP_MIX_NON_GAME_SOUND or int(scene_num) in game_len))
                         built = True
                         print(f"scene {scene_num}: built from the animated clip")
                     except Exception as e:
