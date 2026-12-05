@@ -5134,7 +5134,7 @@ def make_hook_thumbnail(image_path, text, title, out_path, tmp):
 
 def main():
     manifest = json.loads(os.environ["MANIFEST_JSON"])
-    global WIDTH, HEIGHT, SUBTITLES, SUB_WRAP_CHARS, SUB_CHUNK_CHARS, SUB_BOTTOM_MARGIN, SUB_FONT_SIZE
+    global WIDTH, HEIGHT, SUBTITLES, SUB_WRAP_CHARS, SUB_CHUNK_CHARS, SUB_BOTTOM_MARGIN, SUB_FONT_SIZE, SKIP_DEFAULT_MUSIC
     _asp = str(manifest.get("aspect") or "").strip() or "16:9"      # v61: no aspect written = horizontal 16:9
     if _asp in ("16:9", "9:16", "4:3", "1:1"):
         WIDTH, HEIGHT = {"16:9": (1920, 1080), "9:16": (1080, 1920), "4:3": (1440, 1080), "1:1": (1080, 1080)}[_asp]
@@ -5161,6 +5161,11 @@ def main():
                     clip_by_scene[int(c["scene_number"])] = c["clip_url"]
             except (TypeError, ValueError, KeyError):
                 continue
+    # v169: a film made from animated clips (the video model makes the sound) has NO background music and NO burned-in captions; both are for still-picture films only
+    if clip_by_scene:
+        SKIP_DEFAULT_MUSIC = True
+        SUBTITLES = False
+        print("animated clips found: background music and burned-in captions are OFF for this film")
     # v112: 3D clips rendered by scripts/plan3d.py (clips3d.json: {"scene number": "path/to/clip.mp4"})
     try:
         if os.path.exists("clips3d.json"):
