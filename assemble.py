@@ -103,7 +103,7 @@ CLIP_TRIM_NOISE = "-35dB"      # below this loudness counts as silence
 # v145: the video model sometimes INVENTS extra words (before, after or instead of the script). Three guards:
 CLIP_MIX_NON_GAME_SOUND = True    # v178: True = the video model's own natural sound (footsteps, cup clinks, room sound) is heard in scenes where nobody talks. (It was False before: that threw the model's sound away and the film was silent.)
 CLIP_NATIVE_SOUND_VOLUME = 0.9    # v178: how loud that natural sound is (1.0 = as the model made it)
-TTS_ON_CLIP_SCENES = True         # v178 SWITCH: True = the NARRATOR lines still use your Abeo voice in clip scenes. False = no TTS at all while clips are on: every clip scene uses only the video model's own sound and voices (lip sync) and the captions still show the words.
+TTS_ON_CLIP_SCENES = false         # v178 SWITCH: True = the NARRATOR lines still use your Abeo voice in clip scenes. False = no TTS at all while clips are on: every clip scene uses only the video model's own sound and voices (lip sync) and the captions still show the words.
 NATIVE_CUT_AFTER_SPEECH = True    # talking scene: the clip's sound ends shortly after the script's last word (words / NATIVE_WORDS_PER_SEC + margin), so words made up at the end are never heard
 NATIVE_WORDS_PER_SEC = 2.0        # slowest speaking speed the cut allows (the model speaks about 2 to 3 words per second, and pauses between phrases)
 NATIVE_CUT_MARGIN = 1.0           # seconds kept after the last expected word
