@@ -103,10 +103,14 @@ CLIP_TRIM_NOISE = "-35dB"      # below this loudness counts as silence
 # v145: the video model sometimes INVENTS extra words (before, after or instead of the script). Three guards:
 CLIP_MIX_NON_GAME_SOUND = True    # v178: True = the video model's own natural sound (footsteps, cup clinks, room sound) is heard in scenes where nobody talks. (It was False before: that threw the model's sound away and the film was silent.)
 CLIP_NATIVE_SOUND_VOLUME = 0.9    # v178: how loud that natural sound is (1.0 = as the model made it)
-TTS_ON_CLIP_SCENES = False         # v178 SWITCH: True = the NARRATOR lines still use your Abeo voice in clip scenes. False = no TTS at all while clips are on: every clip scene uses only the video model's own sound and voices (lip sync) and the captions still show the words.
+TTS_ON_CLIP_SCENES = True         # v178 SWITCH: True = the NARRATOR lines still use your Abeo voice in clip scenes. False = no TTS at all while clips are on: every clip scene uses only the video model's own sound and voices (lip sync) and the captions still show the words.
 NATIVE_CUT_AFTER_SPEECH = True    # talking scene: the clip's sound ends shortly after the script's last word (words / NATIVE_WORDS_PER_SEC + margin), so words made up at the end are never heard
 NATIVE_WORDS_PER_SEC = 2.0        # slowest speaking speed the cut allows (the model speaks about 2 to 3 words per second, and pauses between phrases)
 NATIVE_CUT_MARGIN = 1.0           # seconds kept after the last expected word
+NATIVE_CUT_BY_SILENCE = True      # v183: THE REAL END OF THE LINE. After the script's last word the model stops, waits, then often makes up words ("Okay, hasker"). If the sound goes quiet for NATIVE_SILENCE_GAP seconds after the line could have finished, the clip is cut there (plus NATIVE_SILENCE_KEEP), so the made-up words are never heard. A slow speaker is safe: pauses inside a line are about 0.4 s, far below the gap.
+NATIVE_SILENCE_GAP = 0.8          # seconds of quiet that mean "the line is over"
+NATIVE_SILENCE_KEEP = 0.3         # seconds of that quiet kept after the last word
+NATIVE_FASTEST_WPS = 4.0          # the earliest the line can end = words / this (so the quiet before the first word is never taken for the end)
 CLIP_FILL_MODE = "hold"     # clip shorter than the scene's voice: "hold" its last frame (v64: never "loop" - looping made an action play twice)
 
 # ---- YOUTUBE THUMBNAIL (edit here) ----
@@ -4393,6 +4397,33 @@ def clip_speech_start(path):
     return 0.0
 
 
+def clip_speech_end(path, trim, nwords):
+    """v183: where the script's line really ends inside the clip (seconds, counted from the trimmed start).
+    The first long quiet stretch after the earliest possible end of the line = the line is over; what comes after is made-up speech.
+    None when no such quiet is found (then the word-count cut is the only guard)."""
+    try:
+        pr = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-vn", "-af", f"silencedetect=noise={CLIP_TRIM_NOISE}:d=0.4", "-f", "null", "-"],
+                            capture_output=True, text=True)
+        txt = pr.stderr or ""
+        total = probe_duration(path)
+        spans, cur = [], None
+        for m in re.finditer(r"silence_(start|end):\s*(-?[0-9.]+)", txt):
+            v = float(m.group(2))
+            if m.group(1) == "start":
+                cur = v
+            elif cur is not None:
+                spans.append((cur, v)); cur = None
+        if cur is not None:
+            spans.append((cur, total))
+        earliest = trim + max(nwords, 1) / max(NATIVE_FASTEST_WPS, 0.5)
+        for s0, e0 in spans:
+            if s0 >= earliest and (e0 - s0) >= NATIVE_SILENCE_GAP and s0 > trim + 0.5:
+                return max(s0 + NATIVE_SILENCE_KEEP - trim, 0.8)
+    except Exception as e:
+        print(f"::warning::end of the line not measured ({e})")
+    return None
+
+
 def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, tmp, segment_path, next_frame=None, native=False, trim=0.0, mix_sound=True, sound_vol=None, tts_off=False):
     """One scene from an animated clip: the clip is fitted to the 9:16 frame on a blurred
     copy of itself (same look as the stills), then subtitles + fades + the scene's voice.
@@ -5353,6 +5384,11 @@ def main():
                                 if _nw and _cap + 0.3 < duration:
                                     print(f"scene {scene_num}: clip sound cut after the last expected word ({duration:.1f}s -> {_cap:.1f}s, {_nw} words)")
                                     duration = _cap
+                                if NATIVE_CUT_BY_SILENCE and _nw:
+                                    _se = clip_speech_end(clip_path, trim, _nw)
+                                    if _se is not None and _se + 0.2 < duration:
+                                        print(f"scene {scene_num}: the line is over, the quiet after it is where the cut goes ({duration:.1f}s -> {_se:.1f}s, {_nw} words): made-up words after it are never heard")
+                                        duration = _se
                             CAPTION_TIMING.pop(f"c{i:03d}", None)          # the words are timed by the model's voice now, not by the TTS file
                             print(f"scene {scene_num}: talking scene - the clip's own voices are used (cut {trim:.2f}s of quiet start)")
                         next_frame = None
