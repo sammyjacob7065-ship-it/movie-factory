@@ -28,6 +28,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import textwrap
@@ -4424,6 +4425,552 @@ def clip_speech_end(path, trim, nwords):
     return None
 
 
+# =====================================================================================================================
+# v184: THE CLIP CHECKER (Whisper hears every word, compares with the script, cuts at the real end of the line;
+#       OpenCV finds the two faces for CapCut-style punch-ins; Gemini watches the clip and reports what is wrong).
+#       Nothing here can stop the film: every step is wrapped, and on any problem the v183 / v178 way is used.
+#       Nothing here sends a clip back to the video model (the daily clip limit): it only cuts, zooms and reports.
+# =====================================================================================================================
+WHISPER_ON = True                 # v184: Whisper listens to every talking clip and finds the exact time of every word
+WHISPER_MODELS = ["small.en", "base.en"]   # tried in this order (the first that loads is used)
+WHISPER_END_KEEP = 0.25           # seconds kept after the last real script word
+WHISPER_START_PAD = 0.25          # seconds kept before the first real script word, when made-up words came before the line
+WHISPER_MIN_COVER = 0.5           # at least this share of the script words must be heard, otherwise the clip is not trusted for cutting
+WHISPER_MIN_WORD_PROB = 0.25      # heard words below this confidence are ignored
+WHISPER_CHECK_QUIET_SCENES = True # also listen to clips that should have NO speech: made-up words there are muted
+PUNCH_ON = True                   # v184: CapCut-style punch-in (two-shot -> speaker close-up -> back), hard cuts, picture only
+PUNCH_ZOOM = 1.45                 # smallest zoom; it grows up to PUNCH_ZOOM_MAX so that the other person is out of the close-up
+PUNCH_ZOOM_MAX = 2.0
+PUNCH_MIN_SECONDS = 3.0           # clips shorter than this keep the plain two-shot
+PUNCH_WIDE_FIRST = 0.9            # seconds of two-shot before the first close-up
+GEMINI_JUDGE_ON = True            # v184: Gemini watches the clip next to the script and reports faults (needs GEMINI_API_KEYS in GitHub secrets)
+GEMINI_JUDGE_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
+CLIP_REPORT = []                  # one dict per scene, printed at the end
+
+
+def _ensure_pkg(import_name, pip_name=None):
+    """Import a package; if it is missing, install it once (the GitHub machine has internet) and import again. None if it cannot be had."""
+    try:
+        return __import__(import_name)
+    except Exception:
+        pass
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", pip_name or import_name],
+                       capture_output=True, text=True, timeout=600)
+        return __import__(import_name)
+    except Exception as e:
+        print(f"::warning::{import_name} could not be installed ({str(e)[:120]})")
+        return None
+
+
+def _w_norm(text):
+    """Script / heard text -> list of plain lowercase words (no punctuation; numbers kept)."""
+    t = str(text or "").lower().replace("’", "'").replace("`", "'")
+    t = re.sub(r"[^a-z0-9' ]+", " ", t)
+    return [w.strip("'") for w in t.split() if w.strip("'")]
+
+
+def _w_sim(a, b):
+    if a == b:
+        return 1.0
+    if len(a) <= 2 or len(b) <= 2:
+        return 0.0
+    import difflib
+    r = difflib.SequenceMatcher(None, a, b).ratio()
+    if (a.startswith(b) or b.startswith(a)) and min(len(a), len(b)) >= 4:
+        r = max(r, 0.8)
+    return r
+
+
+def align_words(script_words, heard_words):
+    """Best in-order pairing between the script words and the words Whisper heard (small fuzzy-matching DP).
+    Returns a list of (script_index, heard_index). Names like Amaka heard as 'Amarka' still pair up."""
+    n, m = len(script_words), len(heard_words)
+    if not n or not m:
+        return []
+    S = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            sim = _w_sim(script_words[i - 1], heard_words[j - 1])
+            take = S[i - 1][j - 1] + sim if sim >= 0.72 else -1.0
+            S[i][j] = max(S[i - 1][j], S[i][j - 1], take)
+    pairs, i, j = [], n, m
+    while i > 0 and j > 0:
+        sim = _w_sim(script_words[i - 1], heard_words[j - 1])
+        if sim >= 0.72 and abs(S[i][j] - (S[i - 1][j - 1] + sim)) < 1e-9:
+            pairs.append((i - 1, j - 1)); i -= 1; j -= 1
+        elif abs(S[i][j] - S[i - 1][j]) < 1e-9:
+            i -= 1
+        else:
+            j -= 1
+    pairs.reverse()
+    return pairs
+
+
+_WHISPER_MODEL = {"m": None, "tried": False}
+
+
+def _whisper_model():
+    if _WHISPER_MODEL["m"] is not None or _WHISPER_MODEL["tried"]:
+        return _WHISPER_MODEL["m"]
+    _WHISPER_MODEL["tried"] = True
+    fw = _ensure_pkg("faster_whisper", "faster-whisper")
+    if fw is None:
+        return None
+    for name in WHISPER_MODELS:
+        try:
+            _WHISPER_MODEL["m"] = fw.WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=4)
+            print(f"whisper: model {name} loaded")
+            break
+        except Exception as e:
+            print(f"::warning::whisper model {name} did not load ({str(e)[:120]})")
+    return _WHISPER_MODEL["m"]
+
+
+def whisper_words(path):
+    """[(word, start, end, probability)] of everything spoken in the clip, in clip time. None when Whisper is not available."""
+    if not WHISPER_ON:
+        return None
+    model = _whisper_model()
+    if model is None:
+        return None
+    wav = path + ".w16.wav"
+    try:
+        subprocess.run(["ffmpeg", "-y", "-i", path, "-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, timeout=120)
+        segs, _info = model.transcribe(wav, language="en", word_timestamps=True, beam_size=5, vad_filter=False,
+                                       condition_on_previous_text=False, temperature=0.0)
+        out = []
+        for sg in segs:
+            for w in (sg.words or []):
+                out.append((str(w.word).strip(), float(w.start), float(w.end), float(getattr(w, "probability", 1.0) or 0.0)))
+        return out
+    except Exception as e:
+        print(f"::warning::whisper could not listen to the clip ({str(e)[:160]})")
+        return None
+    finally:
+        try:
+            os.remove(wav)
+        except Exception:
+            pass
+
+
+def whisper_compare(heard, lines, trim):
+    """Compare what was HEARD with what the SCRIPT says. `lines` = [(speaker, text)] in order.
+    Returns a dict: ok, cover, end (clip time), start (clip time or None), missing, invented_before, invented_after,
+    line_ends = [clip time where each script line ends] and the readable report lines."""
+    res = {"ok": False, "cover": 0.0, "end": None, "start": None, "missing": [], "invented_before": [], "invented_after": [],
+           "line_ends": [], "line_starts": [], "notes": []}
+    script_words, owner = [], []
+    for li, (_sp, tx) in enumerate(lines):
+        for w in _w_norm(tx):
+            script_words.append(w); owner.append(li)
+    heard_ok = [h for h in heard if h[3] >= WHISPER_MIN_WORD_PROB and _w_norm(h[0])]
+    hw = [(_w_norm(h[0])[0], h[1], h[2]) for h in heard_ok]
+    res["heard_text"] = " ".join(h[0] for h in heard_ok)
+    res["script_text"] = " ".join(script_words)
+    if not script_words:
+        return res
+    if not hw:
+        res["notes"].append("nothing was heard in the clip")
+        return res
+    pairs = align_words(script_words, [h[0] for h in hw])
+    got = {si for si, _ in pairs}
+    res["cover"] = len(got) / len(script_words)
+    res["missing"] = [script_words[i] for i in range(len(script_words)) if i not in got]
+    if not pairs or res["cover"] < WHISPER_MIN_COVER:
+        res["notes"].append(f"only {int(res['cover'] * 100)}% of the script words were heard - the clip does not say the script")
+        return res
+    first_s, first_h = pairs[0]
+    last_s, last_h = pairs[-1]
+    res["invented_before"] = [hw[j][0] for j in range(first_h)]
+    res["invented_after"] = [hw[j][0] for j in range(last_h + 1, len(hw))]
+    trailing_missing = len(script_words) - 1 - last_s
+    if trailing_missing > 2:
+        res["notes"].append(f"the last {trailing_missing} script words were NOT heard - not cutting (the line may run on)")
+        return res
+    end = hw[last_h][2] + WHISPER_END_KEEP + 0.35 * trailing_missing
+    res["end"] = end
+    if first_s == 0 and res["invented_before"] and hw[first_h][1] > trim + 0.45:
+        res["start"] = max(hw[first_h][1] - WHISPER_START_PAD, 0.0)
+    # where each script line ends / starts (for the punch-in changes between speakers)
+    by_line = {}
+    for si, hj in pairs:
+        by_line.setdefault(owner[si], []).append(hj)
+    for li in range(len(lines)):
+        js = by_line.get(li)
+        res["line_ends"].append(hw[max(js)][2] if js else None)
+        res["line_starts"].append(hw[min(js)][1] if js else None)
+    res["ok"] = True
+    return res
+
+
+# ---------- faces, who is speaking, CapCut punch-in ----------
+def _read_gray_frames(path, step=2, width=480):
+    """[(time, gray small frame)] every `step` frames. [] if OpenCV cannot read the clip."""
+    cv2 = _ensure_pkg("cv2", "opencv-python-headless")
+    if cv2 is None:
+        return [], None, None
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        return [], None, None
+    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    out, k, fw, fh = [], 0, None, None
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if fw is None:
+            fh, fw = fr.shape[:2]
+        if k % step == 0:
+            sc = width / float(fr.shape[1])
+            sm = cv2.resize(fr, (width, int(fr.shape[0] * sc)))
+            out.append((k / fps, cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY)))
+        k += 1
+    cap.release()
+    return out, fw, fh
+
+
+def _load_cascade(cv2, name):
+    """OpenCV's face-finder file: from the installed package, else downloaded once from OpenCV's GitHub. None if neither works."""
+    paths = []
+    try:
+        paths.append(os.path.join(cv2.data.haarcascades, name))
+    except Exception:
+        pass
+    paths.append(os.path.join(tempfile.gettempdir(), name))
+    for p in paths:
+        try:
+            if os.path.exists(p) and os.path.getsize(p) > 1000:
+                c = cv2.CascadeClassifier(p)
+                if not c.empty():
+                    return c
+        except Exception:
+            pass
+    try:
+        r = requests.get("https://raw.githubusercontent.com/opencv/opencv/4.x/data/haarcascades/" + name, timeout=40)
+        if r.status_code == 200 and len(r.content) > 1000:
+            p = os.path.join(tempfile.gettempdir(), name)
+            open(p, "wb").write(r.content)
+            c = cv2.CascadeClassifier(p)
+            if not c.empty():
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def find_two_faces(frames):
+    """Left and right face boxes (x, y, w, h in the small frames) when the picture shows exactly two people for most sampled frames."""
+    cv2 = _ensure_pkg("cv2", "opencv-python-headless")
+    if cv2 is None or not frames:
+        return None
+    casc = _load_cascade(cv2, "haarcascade_frontalface_default.xml")
+    alt = _load_cascade(cv2, "haarcascade_frontalface_alt2.xml")
+    if casc is None:
+        print("::warning::face detector files not available - no punch-in this time")
+        return None
+    alt = alt if alt is not None else casc
+    H, W = frames[0][1].shape[:2]
+    lefts, rights, twos, tried, track = [], [], 0, 0, []
+    for idx in range(0, len(frames), 3):
+        g = frames[idx][1]
+        tried += 1
+        det = casc.detectMultiScale(g, scaleFactor=1.1, minNeighbors=6, minSize=(int(W * 0.07), int(W * 0.07)))
+        if len(det) != 2:
+            det2 = alt.detectMultiScale(g, scaleFactor=1.1, minNeighbors=4, minSize=(int(W * 0.07), int(W * 0.07)))
+            if len(det2) == 2:
+                det = det2
+        if len(det) == 2:
+            a, b = sorted([tuple(int(v) for v in d) for d in det], key=lambda d: d[0])
+            if (b[0] + b[2] / 2.0) - (a[0] + a[2] / 2.0) >= 0.15 * W:
+                lefts.append(a); rights.append(b); twos += 1; track.append((frames[idx][0], a, b))
+    if tried == 0 or twos < max(2, int(0.35 * tried)):
+        return None
+    med = lambda L, i: sorted(x[i] for x in L)[len(L) // 2]
+    box = lambda L: tuple(med(L, i) for i in range(4))
+    return {"left": box(lefts), "right": box(rights), "W": W, "H": H, "track": track}
+
+
+def box_at(faces, side, t):
+    """Where this face is at time t (the sampled detections are joined in a straight line, so a person who moves is followed)."""
+    tr = faces.get("track") or []
+    i = 0 if side == "left" else 1
+    if not tr:
+        return faces[side]
+    if t <= tr[0][0]:
+        return tr[0][1 + i]
+    if t >= tr[-1][0]:
+        return tr[-1][1 + i]
+    for k in range(1, len(tr)):
+        if tr[k][0] >= t:
+            (ta, ba), (tb, bb) = (tr[k - 1][0], tr[k - 1][1 + i]), (tr[k][0], tr[k][1 + i])
+            f = (t - ta) / max(tb - ta, 1e-6)
+            return tuple(ba[q] + (bb[q] - ba[q]) * f for q in range(4))
+    return faces[side]
+
+
+def mouth_motion(frames, faces, side, t0, t1):
+    """How much the MOUTH of this face moves between t0 and t1 (bigger = talking).
+    Head turns and camera moves also change the mouth area, so the movement of the forehead / eyes of the same face is taken away, and
+    frame pairs where the whole picture changed (a cut or a fast camera move) are skipped."""
+    cv2 = _ensure_pkg("cv2", "opencv-python-headless")
+    def crop(g, a0, a1, b0, b1):
+        c = g[max(int(y + a0 * h), 0):int(y + a1 * h), max(int(x + b0 * w), 0):int(x + b1 * w)]
+        return cv2.GaussianBlur(c, (5, 5), 0) if c.size else c
+    tot, prev = 0.0, None
+    for t, g in frames:
+        if t < t0 or t > t1:
+            prev = None
+            continue
+        x, y, w, h = box_at(faces, side, t)
+        m, e, full = crop(g, 0.62, 1.05, 0.20, 0.80), crop(g, 0.15, 0.50, 0.15, 0.85), g
+        if m.size and e.size and prev is not None and prev[0].shape == m.shape and prev[1].shape == e.shape:
+            if float(cv2.absdiff(full, prev[2]).mean()) < 9.0:
+                tot += max(float(cv2.absdiff(m, prev[0]).mean()) - 0.9 * float(cv2.absdiff(e, prev[1]).mean()), 0.0)
+        prev = (m, e, full) if (m.size and e.size) else None
+    return tot
+
+
+def decide_speakers(frames, faces, windows):
+    """windows = [(t0, t1)] one per script line. Returns ['left'|'right'|None] for each window by mouth movement (needs one face to move clearly more)."""
+    out = []
+    for (t0, t1) in windows:
+        if t0 is None or t1 is None or t1 - t0 < 0.4:
+            out.append(None); continue
+        a = mouth_motion(frames, faces, "left", t0, t1)
+        b = mouth_motion(frames, faces, "right", t0, t1)
+        if max(a, b) < 1.0:
+            out.append(None)
+        elif a > 1.8 * b:
+            out.append("left")
+        elif b > 1.8 * a:
+            out.append("right")
+        else:
+            out.append(None)
+    return out
+
+
+def punch_in_clip(clip_path, out_path, faces, shots, clip_w, clip_h, total):
+    """Re-cut the PICTURE of the clip with hard-cut punch-ins. shots = [(t0, t1, 'wide'|'left'|'right')] in clip time covering 0..total.
+    The sound is copied untouched, so nothing can go out of sync. True when the file was made."""
+    try:
+        sx = clip_w / float(faces["W"])
+        sy = clip_h / float(faces["H"])
+        parts, labels = [], []
+        for k, (t0, t1, who) in enumerate(shots):
+            if t1 - t0 < 0.05:
+                continue
+            base = f"[0:v]trim=start={t0:.3f}:end={t1:.3f},setpts=PTS-STARTPTS"
+            if who in ("left", "right"):
+                _tr = faces.get("track") or []
+                _mid = (t0 + t1) / 2.0
+                if _tr and min(abs(q[0] - _mid) for q in _tr) > 1.2:
+                    who = "wide"          # no face was seen near this moment: stay on the two-shot rather than zoom on a guess
+            if who in ("left", "right"):
+                x, y, w, h = box_at(faces, who, (t0 + t1) / 2.0)
+                cx, cy = (x + w / 2.0) * sx, (y + h * 0.55) * sy
+                _lx = faces["left"][0] + faces["left"][2] / 2.0
+                _rx = faces["right"][0] + faces["right"][2] / 2.0
+                _z = max(PUNCH_ZOOM, min(PUNCH_ZOOM_MAX, 1.0 / max(0.85 * (_rx - _lx) / float(faces["W"]), 0.05)))   # close enough that the other person is out of frame
+                cw, ch = clip_w / _z, clip_h / _z
+                x0 = int(min(max(cx - cw / 2.0, 0), clip_w - cw)) // 2 * 2
+                y0 = int(min(max(cy - ch * 0.42, 0), clip_h - ch)) // 2 * 2
+                base += f",crop={int(cw) // 2 * 2}:{int(ch) // 2 * 2}:{x0}:{y0},scale={clip_w}:{clip_h}:flags=lanczos,unsharp=5:5:0.5"
+            base += f",setsar=1[v{k}]"
+            parts.append(base); labels.append(f"[v{k}]")
+        if len(labels) < 2:
+            return False
+        fc = ";".join(parts) + ";" + "".join(labels) + f"concat=n={len(labels)}:v=1:a=0[vv]"
+        cmd = ["ffmpeg", "-y", "-i", clip_path, "-filter_complex", fc, "-map", "[vv]", "-map", "0:a?",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p", "-c:a", "copy", out_path]
+        pr = subprocess.run(cmd, capture_output=True, text=True)
+        return pr.returncode == 0 and os.path.exists(out_path) and probe_duration(out_path) > 0.5
+    except Exception as e:
+        print(f"::warning::punch-in not made ({str(e)[:160]})")
+        return False
+
+
+def plan_punch_shots(trim, end, line_starts, line_ends, sides, total):
+    """Shots in CLIP time. Two-shot at the start, then a close-up on whoever speaks, changing when the speaker changes; the quiet before the line stays wide."""
+    shots = []
+    t_first = trim + PUNCH_WIDE_FIRST
+    lines = [(s, e, w) for s, e, w in zip(line_starts, line_ends, sides) if s is not None and e is not None and w]
+    if not lines or end - trim < PUNCH_MIN_SECONDS:
+        return []
+    shots.append((0.0, max(t_first, lines[0][0] - 0.15), "wide"))
+    cursor = shots[0][1]
+    for k, (s, e, w) in enumerate(lines):
+        t_end = (lines[k + 1][0] - 0.15) if k + 1 < len(lines) else total
+        t_end = max(t_end, cursor + 0.6)
+        if t_end - cursor >= 0.8:
+            shots.append((cursor, min(t_end, total), w)); cursor = min(t_end, total)
+    if cursor < total - 0.05:
+        shots.append((cursor, total, shots[-1][2] if len(shots) > 1 else "wide"))
+    return shots if len(shots) >= 2 else []
+
+
+# ---------- Gemini watches the clip next to the script (report only) ----------
+def gemini_judge(clip_path, scene_no, lines, scene_text):
+    """Ask Gemini to compare what is SEEN and HEARD with the script. Returns a list of plain-English faults ([] = none found, None = not run)."""
+    if not GEMINI_JUDGE_ON:
+        return None
+    keys = [k.strip() for k in (os.environ.get("GEMINI_API_KEYS", "") + "," + os.environ.get("GEMINI_API_KEY", "")).split(",") if k.strip()]
+    if not keys:
+        return None
+    try:
+        import base64
+        small = clip_path + ".judge.mp4"
+        subprocess.run(["ffmpeg", "-y", "-i", clip_path, "-vf", "scale='min(480,iw)':-2", "-c:v", "libx264", "-crf", "30", "-preset", "veryfast",
+                        "-c:a", "aac", "-b:a", "64k", small], capture_output=True, timeout=180)
+        data = base64.b64encode(open(small if os.path.exists(small) else clip_path, "rb").read()).decode()
+        said = "\n".join(f"{sp}: {tx}" for sp, tx in lines) or "(nobody speaks in this shot)"
+        prompt = (
+            "You are the quality inspector of a short film factory. Watch and listen to this clip and compare it with the SCRIPT of the shot.\n\n"
+            f"SHOT DESCRIPTION:\n{scene_text[:1800]}\n\nSPOKEN LINES (exactly these words, nothing else):\n{said}\n\n"
+            "Report ONLY real faults you can clearly see or hear. Check: (1) a person who should enter the room is already standing there; "
+            "(2) an object appears that the script does not mention (a mug, cup, bag, phone...) or an object that should be there is missing or changes colour; "
+            "(3) the wrong person's mouth moves for a line, or both mouths move; (4) words are spoken that are NOT in the lines above; "
+            "(5) a person holds something in the wrong hand or holds two things; (6) clothes or faces differ from the description; (7) anything physically impossible.\n"
+            'Answer with JSON only: {"faults":[{"kind":"entrance|object|speaker|extra_words|hands|outfit|impossible|other","seconds":<number or null>,"what":"one short plain sentence"}],"score":<0-10 how well the clip follows the script>}. '
+            'If nothing is wrong: {"faults":[],"score":10}.'
+        )
+        body = {"contents": [{"parts": [{"inline_data": {"mime_type": "video/mp4", "data": data}}, {"text": prompt}]}],
+                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}}
+        last = ""
+        for model in GEMINI_JUDGE_MODELS:
+            for key in keys:
+                try:
+                    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+                                      json=body, timeout=150)
+                    if r.status_code != 200:
+                        last = f"{r.status_code}"; continue
+                    txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    js = json.loads(re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip())
+                    out = []
+                    for f in (js.get("faults") or [])[:8]:
+                        sec = f.get("seconds")
+                        out.append(f"{'at ' + format(float(sec), '.0f') + 's: ' if isinstance(sec, (int, float)) else ''}[{f.get('kind', 'other')}] {str(f.get('what', ''))[:160]}")
+                    return out + ([f"Gemini score for this clip: {js.get('score')}/10"] if js.get("score") is not None else [])
+                except Exception as e:
+                    last = str(e)[:80]
+        print(f"::warning::scene {scene_no}: Gemini judge gave no answer ({last})")
+    except Exception as e:
+        print(f"::warning::scene {scene_no}: Gemini judge skipped ({str(e)[:120]})")
+    return None
+
+
+def scene_text_for_judge(scene):
+    """The shot description: every text field of the scene that looks like a picture / action / camera description."""
+    bits = []
+    try:
+        for k, v in (scene or {}).items():
+            if isinstance(v, str) and v.strip() and re.search(r"prompt|action|descr|shot|motion|visual|camera|setting|scene_text", str(k), re.I):
+                bits.append(f"{k}: {v.strip()}")
+    except Exception:
+        pass
+    return "\n".join(bits)[:2500]
+
+
+def print_clip_report():
+    if not CLIP_REPORT:
+        return
+    print("\n================ CLIP CHECK (script vs what the clips really say and show) ================")
+    for r in CLIP_REPORT:
+        print(f"--- scene {r['scene']} ---")
+        for ln in r["lines"]:
+            print("   " + ln)
+    print("===========================================================================================\n")
+
+
+def whisper_decide(clip_path, exp_lines, trim, duration, scene_no, rep):
+    """Listen to the clip, compare with the script, and decide the cut.
+    Returns (trim, duration, result). When Whisper is not available or does not trust the clip, trim / duration come back unchanged (the v183 cut stays)."""
+    wr = None
+    try:
+        heard = whisper_words(clip_path)
+        if heard is None:
+            rep["lines"].append("Whisper not available - the silence / word-count cut was used")
+            return trim, duration, None
+        wr = whisper_compare(heard, exp_lines, trim)
+        rep["lines"].append("script : " + (wr.get("script_text") or ""))
+        rep["lines"].append("heard  : " + (wr.get("heard_text") or "(nothing)"))
+        rep["lines"].append(f"match  : {int(wr['cover'] * 100)}% of the script words were heard")
+        if wr["missing"]:
+            rep["lines"].append("NOT said by the clip: " + " ".join(wr["missing"]))
+        if wr["invented_before"]:
+            rep["lines"].append("made-up words BEFORE the line: " + " ".join(wr["invented_before"]))
+        if wr["invented_after"]:
+            rep["lines"].append("made-up words AFTER the line (cut away): " + " ".join(wr["invented_after"]))
+        for n in wr["notes"]:
+            rep["lines"].append("note   : " + n)
+        if wr["ok"]:
+            total = probe_duration(clip_path)
+            new_trim = trim
+            if wr["start"] is not None and wr["start"] > trim + 0.3:
+                new_trim = min(wr["start"], trim + 1.5)
+                rep["lines"].append(f"cut the start: made-up words before the line are gone (start {trim:.2f}s -> {new_trim:.2f}s)")
+            end_abs = min(wr["end"], total)
+            new_dur = max(end_abs - new_trim, 0.8)
+            rep["lines"].append(f"cut the end at {end_abs:.2f}s (0.25s after the last script word); the clip plays {new_dur:.1f}s")
+            print(f"scene {scene_no}: WHISPER heard the line; cut at {end_abs:.2f}s ({duration:.1f}s -> {new_dur:.1f}s)")
+            return new_trim, new_dur, wr
+        rep["lines"].append("Whisper did not trust this clip for cutting - the silence / word-count cut was used")
+    except Exception as e:
+        print(f"::warning::scene {scene_no}: whisper step skipped ({str(e)[:160]})")
+        rep["lines"].append("Whisper step skipped (error) - the silence / word-count cut was used")
+    return trim, duration, wr
+
+
+def punch_decide(clip_path, wr, trim, duration, tmp, scene_no, rep):
+    """CapCut punch-in: needs exactly two faces. The speaker is found by whose mouth moves (not by the script), and a mismatch with the
+    script's speaker is reported. Returns the path of the clip to use (the same path when nothing was changed)."""
+    if not PUNCH_ON or not wr or not wr.get("ok"):
+        return clip_path
+    try:
+        frames, cw, ch = _read_gray_frames(clip_path)
+        if not frames or not cw:
+            return clip_path
+        faces = find_two_faces(frames)
+        if not faces:
+            rep["lines"].append("punch-in: not made (two clear faces not found)")
+            return clip_path
+        sides = decide_speakers(frames, faces, list(zip(wr["line_starts"], wr["line_ends"])))
+        total = probe_duration(clip_path)
+        shots = plan_punch_shots(trim, trim + duration, wr["line_starts"], wr["line_ends"], sides, total)
+        if not shots:
+            rep["lines"].append("punch-in: not made (could not tell who speaks, or the clip is too short)")
+            return clip_path
+        out = os.path.join(tmp, f"s{scene_no}_punch.mp4")
+        if punch_in_clip(clip_path, out, faces, shots, cw, ch, total):
+            rep["lines"].append("punch-in: " + " -> ".join(f"{w}@{a:.1f}s" for a, _b, w in shots))
+            print(f"scene {scene_no}: punch-in made ({len(shots)} shots)")
+            return out
+        rep["lines"].append("punch-in: not made (picture could not be re-cut)")
+    except Exception as e:
+        print(f"::warning::scene {scene_no}: punch-in skipped ({str(e)[:160]})")
+    return clip_path
+
+
+def quiet_scene_check(clip_path, scene_no, rep):
+    """A clip that should have NO speech: if Whisper hears real words, the made-up words are muted (the clip's sound is not mixed in).
+    True = muted."""
+    if not (WHISPER_ON and WHISPER_CHECK_QUIET_SCENES):
+        return False
+    try:
+        heard = whisper_words(clip_path)
+        if not heard:
+            return False
+        words = [h for h in heard if h[3] >= 0.5 and len(_w_norm(h[0])) > 0]
+        if len(words) >= 2:
+            txt = " ".join(h[0] for h in words)
+            rep["lines"].append(f"this shot has no spoken line but the clip says: \"{txt}\" -> muted")
+            print(f"scene {scene_no}: made-up speech in a silent shot muted: {txt[:60]!r}")
+            return True
+    except Exception as e:
+        print(f"::warning::scene {scene_no}: quiet-scene check skipped ({str(e)[:120]})")
+    return False
+
+
 def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, tmp, segment_path, next_frame=None, native=False, trim=0.0, mix_sound=True, sound_vol=None, tts_off=False):
     """One scene from an animated clip: the clip is fitted to the 9:16 frame on a blurred
     copy of itself (same look as the stills), then subtitles + fades + the scene's voice.
@@ -5374,6 +5921,10 @@ def main():
                         if not os.path.exists(clip_path):
                             download(clip_url, clip_path)
                         native, trim = False, 0.0
+                        _orig_clip = clip_path
+                        _rep = {"scene": scene_num, "lines": []}
+                        CLIP_REPORT.append(_rep)
+                        _mute_clip = False
                         if NATIVE_VOICE_DIALOGUE and sub_lines and all(l["speaker"] != "NARRATOR" for l in sub_lines) and clip_has_audio_stream(clip_path):
                             native = True
                             trim = clip_speech_start(clip_path) if CLIP_TRIM_START else 0.0
@@ -5389,8 +5940,22 @@ def main():
                                     if _se is not None and _se + 0.2 < duration:
                                         print(f"scene {scene_num}: the line is over, the quiet after it is where the cut goes ({duration:.1f}s -> {_se:.1f}s, {_nw} words): made-up words after it are never heard")
                                         duration = _se
+                            if WHISPER_ON:
+                                trim, duration, _wr = whisper_decide(clip_path, [(str(l.get("speaker") or ""), str(l.get("text") or "")) for l in sub_lines], trim, duration, scene_num, _rep)
+                                if PUNCH_ON and _wr:
+                                    clip_path = punch_decide(clip_path, _wr, trim, duration, tmp, scene_num, _rep)
                             CAPTION_TIMING.pop(f"c{i:03d}", None)          # the words are timed by the model's voice now, not by the TTS file
                             print(f"scene {scene_num}: talking scene - the clip's own voices are used (cut {trim:.2f}s of quiet start)")
+                        if not native and not sub_lines:
+                            _mute_clip = quiet_scene_check(clip_path, scene_num, _rep)
+                        try:
+                            _jf = gemini_judge(_orig_clip, scene_num, [(str(l.get("speaker") or ""), str(l.get("text") or "")) for l in sub_lines], scene_text_for_judge(scene))
+                            if _jf is not None:
+                                _rep["lines"].append("Gemini watched the clip: " + ("no faults found" if not _jf else ""))
+                                for _x in _jf:
+                                    _rep["lines"].append("   Gemini: " + _x)
+                        except Exception as _e:
+                            print(f"::warning::scene {scene_num}: judge skipped ({str(_e)[:100]})")
                         next_frame = None
                         if CLIP_JOIN_BLEND > 0 and i + 1 < len(scenes) and int(scene_num) not in game_len:
                             try:
@@ -5411,7 +5976,7 @@ def main():
                             except Exception as e:
                                 print(f"::warning::scene {scene_num}: soft join skipped ({e})")
                                 next_frame = None
-                        build_clip_segment(i, clip_path, scene_audio_path, duration, sub_text, tmp, segment_path, next_frame, native, trim, mix_sound=(CLIP_MIX_NON_GAME_SOUND or int(scene_num) in game_len), sound_vol=(CLIP_AUDIO_VOLUME if int(scene_num) in game_len else CLIP_NATIVE_SOUND_VOLUME), tts_off=(not TTS_ON_CLIP_SCENES))
+                        build_clip_segment(i, clip_path, scene_audio_path, duration, sub_text, tmp, segment_path, next_frame, native, trim, mix_sound=((CLIP_MIX_NON_GAME_SOUND or int(scene_num) in game_len) and not _mute_clip), sound_vol=(CLIP_AUDIO_VOLUME if int(scene_num) in game_len else CLIP_NATIVE_SOUND_VOLUME), tts_off=((not TTS_ON_CLIP_SCENES) and not _mute_clip))
                         built = True
                         print(f"scene {scene_num}: built from the animated clip")
                     except Exception as e:
@@ -5466,6 +6031,10 @@ def main():
                     print(f"::warning::captions for scene {scene_num} skipped ({str(e)[:100]})")
                 film_cursor += seg_len
 
+            try:
+                print_clip_report()
+            except Exception:
+                pass
             final_list = os.path.join(tmp, "final_list.txt")
             with open(final_list, "w") as f:
                 for p in segment_paths:
