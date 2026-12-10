@@ -4810,7 +4810,7 @@ def plan_punch_shots(trim, end, line_starts, line_ends, sides, total):
 
 
 # ---------- Gemini watches the clip next to the script (report only) ----------
-def gemini_judge(clip_path, scene_no, lines, scene_text):
+def gemini_judge(clip_path, scene_no, lines, scene_text, whisper=None):
     """Ask Gemini to compare what is SEEN and HEARD with the script. Returns a list of plain-English faults ([] = none found, None = not run)."""
     if not GEMINI_JUDGE_ON:
         return None
@@ -4827,9 +4827,13 @@ def gemini_judge(clip_path, scene_no, lines, scene_text):
         prompt = (
             "You are the quality inspector of a short film factory. Watch and listen to this clip and compare it with the SCRIPT of the shot.\n\n"
             f"SHOT DESCRIPTION:\n{scene_text[:1800]}\n\nSPOKEN LINES (exactly these words, nothing else):\n{said}\n\n"
-            "Report ONLY real faults you can clearly see or hear. Check: (1) a person who should enter the room is already standing there; "
+            + ((("A speech-to-text tool (exact about WORDS and timing) heard this in the clip: \"" + str(whisper.get("heard", ""))[:400] + "\". "
+                 + ("Words of the script it never heard: " + " ".join(whisper.get("missing") or [])[:200] + ". " if whisper.get("missing") else "")
+                 + ("Made-up words it heard: " + " ".join(whisper.get("invented") or [])[:200] + ". " if whisper.get("invented") else "")
+                 + "Trust it for the words; you do the PICTURE (people, places, hands, objects, which mouth moves).\n\n") if whisper and whisper.get("heard") is not None else ""))
+            + "Report ONLY real faults you can clearly see or hear. Check: (1) a person who should enter the room is already standing there; "
             "(2) an object appears that the script does not mention (a mug, cup, bag, phone...) or an object that should be there is missing or changes colour; "
-            "(3) the wrong person's mouth moves for a line, or both mouths move; (4) words are spoken that are NOT in the lines above; "
+            "(3) the wrong person's mouth moves for a line, or both mouths move; (4) words are spoken that are NOT in the lines above (never invent words yourself: only report words you clearly hear); "
             "(5) a person holds something in the wrong hand or holds two things; (6) clothes or faces differ from the description; (7) anything physically impossible.\n"
             'Answer with JSON only: {"faults":[{"kind":"entrance|object|speaker|extra_words|hands|outfit|impossible|other","seconds":<number or null>,"what":"one short plain sentence"}],"score":<0-10 how well the clip follows the script>}. '
             'If nothing is wrong: {"faults":[],"score":10}.'
@@ -4880,6 +4884,14 @@ def print_clip_report():
         for ln in r["lines"]:
             print("   " + ln)
     print("===========================================================================================\n")
+    try:
+        tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(), os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        if tok and chat:
+            txt = "CLIP CHECK\n" + "\n".join(f"--- scene {r['scene']} ---\n" + "\n".join(r["lines"]) for r in CLIP_REPORT)
+            for k in range(0, min(len(txt), 12000), 3800):
+                requests.post(f"https://api.telegram.org/bot{tok}/sendMessage", data={"chat_id": chat, "text": txt[k:k + 3800]}, timeout=30)
+    except Exception as e:
+        print(f"::warning::clip report not sent to Telegram ({str(e)[:100]})")
 
 
 def whisper_decide(clip_path, exp_lines, trim, duration, scene_no, rep):
@@ -4892,6 +4904,7 @@ def whisper_decide(clip_path, exp_lines, trim, duration, scene_no, rep):
             rep["lines"].append("Whisper not available - the silence / word-count cut was used")
             return trim, duration, None
         wr = whisper_compare(heard, exp_lines, trim)
+        rep["heard"] = wr.get("heard_text") or ""; rep["missing"] = list(wr.get("missing") or []); rep["invented"] = list(wr.get("invented_before") or []) + list(wr.get("invented_after") or [])
         rep["lines"].append("script : " + (wr.get("script_text") or ""))
         rep["lines"].append("heard  : " + (wr.get("heard_text") or "(nothing)"))
         rep["lines"].append(f"match  : {int(wr['cover'] * 100)}% of the script words were heard")
@@ -5949,7 +5962,7 @@ def main():
                         if not native and not sub_lines:
                             _mute_clip = quiet_scene_check(clip_path, scene_num, _rep)
                         try:
-                            _jf = gemini_judge(_orig_clip, scene_num, [(str(l.get("speaker") or ""), str(l.get("text") or "")) for l in sub_lines], scene_text_for_judge(scene))
+                            _jf = gemini_judge(_orig_clip, scene_num, [(str(l.get("speaker") or ""), str(l.get("text") or "")) for l in sub_lines], scene_text_for_judge(scene), _rep)
                             if _jf is not None:
                                 _rep["lines"].append("Gemini watched the clip: " + ("no faults found" if not _jf else ""))
                                 for _x in _jf:
