@@ -5038,15 +5038,44 @@ SFX_FILL_ON = True
 SFX_FILL_ROOMTONE_IF_NONE = True       # no file fits: fill with a very quiet generated room tone (never dead silence)
 SFX_FILL_REL_AMBIENCE = -13.0          # dB under the clip's own average sound
 SFX_FILL_REL_ACTION = -9.0
-SFX_FILL_RULES = [                     # (words in the shot text, [file names that fit], kind)
-    (r"walk|enter|step|come in|came in|arriv|run|ran|stride|march|footstep|approach", ["footsteps", "footstep", "walking", "steps"], "action"),
-    (r"plate|dish|cup|spoon|fork|glass|bottle|cutlery|ceramic|clink", ["plate_clink", "clink", "dishes", "cutlery"], "action"),
-    (r"door|knock|gate", ["door_open", "door", "knock"], "action"),
-    (r"envelope|paper|letter|file|document|page|folder|newspaper", ["paper_rustle", "paper", "rustle"], "action"),
-    (r"laugh|chuckle|giggle|haha", ["group_laugh", "laugh", "laughter"], "action"),
-    (r"supermarket|market|store|shop|aisle|mall", ["supermarket_ambience", "supermarket", "market_ambience", "crowd_light"], "ambience"),
-    (r"street|road|outside|compound|yard|garden", ["street_ambience", "outdoor_ambience", "street", "outdoor"], "ambience"),
-    (r"office|hospital|school|church|hall", ["office_ambience", "room_tone", "ambience"], "ambience"),
+SFX_FILL_RULES = [                     # (words in the shot text, [file names that fit], kind). The first fitting file wins: one action sound + one ambience per hole.
+    # ---- action sounds ----
+    (r"\b(?:walk\w*|enter\w*|steps?|stepp\w+|come in|came in|arriv\w+|strid\w+|march\w*|footsteps?|approach\w*|rush\w*|hurr\w+|run|runs|running|ran)\b", ["footsteps", "footstep", "walking", "steps"], "action"),
+    (r"\b(?:plates?|dish\w*|spoons?|forks?|cutlery|ceramic|clink\w*|tableware)\b", ["plate_clink", "clink", "dishes", "cutlery"], "action"),
+    (r"\b(?:glass\w*|bottles?|cups?|mugs?|drink\w*|toast)\b", ["glass_clink", "bottle_clink", "glass", "bottle", "cup_set_down"], "action"),
+    (r"\b(?:pour\w*|splash\w*)\b", ["pour_water", "pouring", "water_pour"], "action"),
+    (r"\b(?:knock\w*)\b", ["door_knock", "knock"], "action"),
+    (r"\b(?:door|doors|gate|slam\w*)\b", ["door_open", "door_close", "door", "gate"], "action"),
+    (r"\b(?:envelope|paper|papers|letter|files?|documents?|pages?|folder|newspaper|result)\b", ["paper_rustle", "paper", "rustle"], "action"),
+    (r"\b(?:phone|phones|calls?|calling|rings?|ringing)\b", ["phone_ring", "phone_buzz", "phone"], "action"),
+    (r"\b(?:keys?|keychain)\b", ["keys_jingle", "keys"], "action"),
+    (r"\b(?:bag|bags|zip\w*|handbag|backpack|basket)\b", ["bag_rustle", "bag", "basket_set_down"], "action"),
+    (r"\b(?:chair|stool|sits?|sat|sitting|stands? up|rises?|rose)\b", ["chair_scrape", "chair", "sit_down"], "action"),
+    (r"\b(?:car|cars|vehicle|drives?|driving|engine|taxi|bus)\b", ["car_engine", "car_door", "car", "traffic_pass"], "action"),
+    (r"\b(?:slaps?|slapp\w+|hits?|punch\w*|bang\w*|thump\w*|table slam)\b", ["slap", "hit", "thump", "punch"], "action"),
+    (r"\b(?:gasp\w*|shock\w*|stunn\w*|disbelief)\b", ["gasp", "shock_gasp"], "action"),
+    (r"\b(?:cry|cries|crying|tears?|sobs?|sobbing|weep\w*)\b", ["sob_soft", "crying_soft", "cry", "sob"], "action"),
+    (r"\b(?:laugh\w*|chuckl\w*|giggl\w*|haha)\b", ["group_laugh", "laugh", "laughter"], "action"),
+    (r"\b(?:clap\w*|applaus\w*|cheer\w*)\b", ["clapping", "applause", "clap"], "action"),
+    (r"\b(?:hug\w*|embrac\w*|cloth\w*|shirt|dress|jacket)\b", ["cloth_rustle", "hug_rustle", "cloth"], "action"),
+    (r"\b(?:typ\w+|keyboard|laptop|computer)\b", ["typing", "keyboard_typing", "keyboard"], "action"),
+    (r"\b(?:fry\w*|cook\w*|sizzl\w*|pot|pan|stove|kitchen)\b", ["cooking_sizzle", "sizzle", "cooking"], "action"),
+    (r"\b(?:sink|tap|wash\w*|shower|water running)\b", ["water_running", "tap_water", "water"], "action"),
+    (r"\b(?:pack\w*|suitcase|luggage|wheel\w*|trolley|cart)\b", ["trolley_roll", "suitcase_roll", "trolley", "wheels"], "action"),
+    # ---- ambience for the place ----
+    (r"\b(?:supermarket|store|shop|aisle|mall|checkout)\b", ["supermarket_ambience", "supermarket", "store_ambience", "crowd_light"], "ambience"),
+    (r"\b(?:market|bazaar|stall|stalls)\b", ["market_ambience", "market", "crowd_busy"], "ambience"),
+    (r"\b(?:restaurant|cafe|canteen|bar|buka|eatery)\b", ["restaurant_ambience", "restaurant", "cafe_ambience", "crowd_light"], "ambience"),
+    (r"\b(?:hospital|clinic|ward|doctor)\b", ["hospital_ambience", "hospital", "office_ambience"], "ambience"),
+    (r"\b(?:church|mosque|hall|wedding|party|crowd)\b", ["hall_ambience", "church_ambience", "crowd_light"], "ambience"),
+    (r"\b(?:school|classroom|office|meeting|boardroom)\b", ["office_ambience", "classroom_ambience", "room_tone"], "ambience"),
+    (r"\b(?:street|road|outside|compound|junction|traffic|roadside)\b", ["street_ambience", "traffic_ambience", "outdoor_ambience", "street", "outdoor"], "ambience"),
+    (r"\b(?:rain|storm|thunder)\b", ["rain_ambience", "rain", "thunder"], "ambience"),
+    (r"\b(?:night|midnight|dark)\b", ["night_ambience", "night_crickets", "crickets", "room_tone"], "ambience"),
+    (r"\b(?:garden|yard|morning|birds?|farm|village)\b", ["birds_ambience", "garden_ambience", "birds", "outdoor_ambience"], "ambience"),
+    (r"\b(?:generator|power cut|nepa)\b", ["generator_hum", "generator"], "ambience"),
+    (r"\b(?:kitchen)\b", ["kitchen_ambience", "room_tone"], "ambience"),
+    (r"\b(?:living room|dining|bedroom|house|home|room|parlour|parlor)\b", ["living_room_ambience", "house_ambience", "room_tone", "indoor_ambience"], "ambience"),
     (r".", ["room_tone", "roomtone", "ambience", "indoor_ambience"], "ambience"),
 ]
 
