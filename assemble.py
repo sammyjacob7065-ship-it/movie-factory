@@ -4439,6 +4439,12 @@ WHISPER_MIN_COVER = 0.5           # at least this share of the script words must
 WHISPER_MIN_WORD_PROB = 0.25      # heard words below this confidence are ignored
 WHISPER_CHECK_QUIET_SCENES = True # also listen to clips that should have NO speech: made-up words there are muted
 PUNCH_ON = True                   # v184: CapCut-style punch-in (two-shot -> speaker close-up -> back), hard cuts, picture only
+CINE_GRADE_ON = os.environ.get("CINE_GRADE", "1") != "0"   # mild warm cinema grade + very light film grain on clip films (set env CINE_GRADE=0 to switch off)
+CINE_GRADE_VF = "eq=contrast=1.05:saturation=1.06:gamma=0.98,colorbalance=rm=0.03:gm=0.0:bm=-0.03:rh=0.02:bh=-0.02,noise=alls=3:allf=t"
+PUNCH_CENTER_Y = 0.44              # v186: the face sits here from the top of the frame (0.5 = exact middle; 0.44 leaves a little head room)
+PUNCH_SIZE_MEDIUM = 1.5            # v186: speaker angle (head and shoulders)
+PUNCH_SIZE_TIGHT = 1.9             # v186: reaction close-up of the listener
+PUNCH_REACT_MIN_LINE = 3.2         # v186: a line at least this long gets a reaction cut to the listener (only if the listener's mouth stays still)
 PUNCH_ZOOM = 1.45                 # smallest zoom; it grows up to PUNCH_ZOOM_MAX so that the other person is out of the close-up
 PUNCH_ZOOM_MAX = 2.0
 PUNCH_MIN_SECONDS = 3.0           # clips shorter than this keep the plain two-shot
@@ -4446,6 +4452,7 @@ PUNCH_WIDE_FIRST = 0.9            # seconds of two-shot before the first close-u
 GEMINI_JUDGE_ON = True            # v184: Gemini watches the clip next to the script and reports faults (needs GEMINI_API_KEYS in GitHub secrets)
 GEMINI_JUDGE_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
 CLIP_REPORT = []                  # one dict per scene, printed at the end
+SCENE_LINE_TIMES = {}             # v186: scene number -> [(start, end)] of each spoken line, in the scene's own time (after the cut)
 
 
 def _ensure_pkg(import_name, pip_name=None):
@@ -4607,7 +4614,7 @@ def whisper_compare(heard, lines, trim):
 # ---------- faces, who is speaking, CapCut punch-in ----------
 def _read_gray_frames(path, step=2, width=480):
     """[(time, gray small frame)] every `step` frames. [] if OpenCV cannot read the clip."""
-    cv2 = _ensure_pkg("cv2", "opencv-python-headless")
+    cv2 = _ensure_pkg("cv2", "opencv-python-headless<5")
     if cv2 is None:
         return [], None, None
     cap = cv2.VideoCapture(path)
@@ -4661,7 +4668,7 @@ def _load_cascade(cv2, name):
 
 def find_two_faces(frames):
     """Left and right face boxes (x, y, w, h in the small frames) when the picture shows exactly two people for most sampled frames."""
-    cv2 = _ensure_pkg("cv2", "opencv-python-headless")
+    cv2 = _ensure_pkg("cv2", "opencv-python-headless<5")
     if cv2 is None or not frames:
         return None
     casc = _load_cascade(cv2, "haarcascade_frontalface_default.xml")
@@ -4713,7 +4720,7 @@ def mouth_motion(frames, faces, side, t0, t1):
     """How much the MOUTH of this face moves between t0 and t1 (bigger = talking).
     Head turns and camera moves also change the mouth area, so the movement of the forehead / eyes of the same face is taken away, and
     frame pairs where the whole picture changed (a cut or a fast camera move) are skipped."""
-    cv2 = _ensure_pkg("cv2", "opencv-python-headless")
+    cv2 = _ensure_pkg("cv2", "opencv-python-headless<5")
     def crop(g, a0, a1, b0, b1):
         c = g[max(int(y + a0 * h), 0):int(y + a1 * h), max(int(x + b0 * w), 0):int(x + b1 * w)]
         return cv2.GaussianBlur(c, (5, 5), 0) if c.size else c
@@ -4761,6 +4768,8 @@ def punch_in_clip(clip_path, out_path, faces, shots, clip_w, clip_h, total):
             if t1 - t0 < 0.05:
                 continue
             base = f"[0:v]trim=start={t0:.3f}:end={t1:.3f},setpts=PTS-STARTPTS"
+            _tight = who.endswith("+")
+            who = who.rstrip("+")
             if who in ("left", "right"):
                 _tr = faces.get("track") or []
                 _mid = (t0 + t1) / 2.0
@@ -4768,13 +4777,35 @@ def punch_in_clip(clip_path, out_path, faces, shots, clip_w, clip_h, total):
                     who = "wide"          # no face was seen near this moment: stay on the two-shot rather than zoom on a guess
             if who in ("left", "right"):
                 x, y, w, h = box_at(faces, who, (t0 + t1) / 2.0)
-                cx, cy = (x + w / 2.0) * sx, (y + h * 0.55) * sy
-                _lx = faces["left"][0] + faces["left"][2] / 2.0
-                _rx = faces["right"][0] + faces["right"][2] / 2.0
-                _z = max(PUNCH_ZOOM, min(PUNCH_ZOOM_MAX, 1.0 / max(0.85 * (_rx - _lx) / float(faces["W"]), 0.05)))   # close enough that the other person is out of frame
-                cw, ch = clip_w / _z, clip_h / _z
-                x0 = int(min(max(cx - cw / 2.0, 0), clip_w - cw)) // 2 * 2
-                y0 = int(min(max(cy - ch * 0.42, 0), clip_h - ch)) // 2 * 2
+                cx, cy = (x + w / 2.0) * sx, (y + h / 2.0) * sy          # centre of the FACE
+                _other = "right" if who == "left" else "left"
+                _ox, _oy, _ow, _oh = box_at(faces, _other, (t0 + t1) / 2.0)
+                _ocx = (_ox + _ow / 2.0) * sx
+                # size: the chosen angle, but never smaller than what is needed to (a) put the face in the MIDDLE and (b) keep the other person out of the picture
+                _z = PUNCH_SIZE_TIGHT if _tight else PUNCH_SIZE_MEDIUM
+                _edge = max(min(cx, clip_w - cx), 1.0)
+                _z = max(_z, clip_w / (2.0 * _edge))                                   # centre the face horizontally
+                _gap = abs(_ocx - cx)
+                if _gap > 1.0:
+                    _z = max(_z, clip_w / (2.0 * max(_gap - 0.12 * clip_w, 1.0)))     # the other person's body (about 12% of the width either side of their face) stays out of the angle
+                _z = min(_z, PUNCH_ZOOM_MAX)
+                # SAFETY: the speaker's whole face (plus a margin) must stay inside the angle. If not, zoom out until it does; if it never does, stay wide.
+                _fx0, _fy0, _fx1, _fy1 = x * sx, y * sy, (x + w) * sx, (y + h) * sy
+                _mx, _my = (_fx1 - _fx0) * 0.35, (_fy1 - _fy0) * 0.35
+                _ok = False
+                while _z >= 1.12:
+                    cw, ch = clip_w / _z, clip_h / _z
+                    x0 = int(min(max(cx - cw / 2.0, 0), clip_w - cw)) // 2 * 2
+                    y0 = int(min(max(cy - ch * PUNCH_CENTER_Y, 0), clip_h - ch)) // 2 * 2
+                    if x0 <= _fx0 - _mx and x0 + cw >= _fx1 + _mx and y0 <= _fy0 - _my and y0 + ch >= _fy1 + _my:
+                        _ok = True
+                        break
+                    _z -= 0.1
+                if not _ok:
+                    parts.append(f"[0:v]trim=start={t0:.3f}:end={t1:.3f},setpts=PTS-STARTPTS,setsar=1[v{k}]")
+                    labels.append(f"[v{k}]")
+                    print(f"punch-in: the face would not stay fully inside the angle at {t0:.1f}s - kept the wide shot there")
+                    continue
                 base += f",crop={int(cw) // 2 * 2}:{int(ch) // 2 * 2}:{x0}:{y0},scale={clip_w}:{clip_h}:flags=lanczos,unsharp=5:5:0.5"
             base += f",setsar=1[v{k}]"
             parts.append(base); labels.append(f"[v{k}]")
@@ -4790,8 +4821,10 @@ def punch_in_clip(clip_path, out_path, faces, shots, clip_w, clip_h, total):
         return False
 
 
-def plan_punch_shots(trim, end, line_starts, line_ends, sides, total):
-    """Shots in CLIP time. Two-shot at the start, then a close-up on whoever speaks, changing when the speaker changes; the quiet before the line stays wide."""
+def plan_punch_shots(trim, end, line_starts, line_ends, sides, total, listener_still=None):
+    """Shots in CLIP time: two-shot to open, then an angle on whoever speaks (head and shoulders, face in the middle). A long line gets a
+    reaction close-up of the LISTENER for its last part when the listener's mouth stays still (listener_still(side, t0, t1) -> bool).
+    A shot label ending in '+' is the tighter close-up."""
     shots = []
     t_first = trim + PUNCH_WIDE_FIRST
     lines = [(s, e, w) for s, e, w in zip(line_starts, line_ends, sides) if s is not None and e is not None and w]
@@ -4802,8 +4835,21 @@ def plan_punch_shots(trim, end, line_starts, line_ends, sides, total):
     for k, (s, e, w) in enumerate(lines):
         t_end = (lines[k + 1][0] - 0.15) if k + 1 < len(lines) else total
         t_end = max(t_end, cursor + 0.6)
-        if t_end - cursor >= 0.8:
-            shots.append((cursor, min(t_end, total), w)); cursor = min(t_end, total)
+        t_end = min(t_end, total)
+        if t_end - cursor < 0.8:
+            continue
+        other = "right" if w == "left" else "left"
+        span = e - s
+        react = 0.0
+        if listener_still and span >= PUNCH_REACT_MIN_LINE:
+            react = min(2.2, max(1.2, span * 0.38))
+            ra, rb = max(e - react, cursor + 1.4), e
+            if rb - ra >= 1.0 and t_end - ra >= 1.0 and listener_still(other, ra, rb):
+                shots.append((cursor, ra, w))
+                shots.append((ra, t_end, other + "+"))
+                cursor = t_end
+                continue
+        shots.append((cursor, t_end, w)); cursor = t_end
     if cursor < total - 0.05:
         shots.append((cursor, total, shots[-1][2] if len(shots) > 1 else "wide"))
     return shots if len(shots) >= 2 else []
@@ -4949,7 +4995,13 @@ def punch_decide(clip_path, wr, trim, duration, tmp, scene_no, rep):
             return clip_path
         sides = decide_speakers(frames, faces, list(zip(wr["line_starts"], wr["line_ends"])))
         total = probe_duration(clip_path)
-        shots = plan_punch_shots(trim, trim + duration, wr["line_starts"], wr["line_ends"], sides, total)
+        _spk = {}
+        def _still(side, t0, t1):
+            try:
+                return mouth_motion(frames, faces, side, t0, t1) < 0.8
+            except Exception:
+                return False
+        shots = plan_punch_shots(trim, trim + duration, wr["line_starts"], wr["line_ends"], sides, total, _still)
         if not shots:
             rep["lines"].append("punch-in: not made (could not tell who speaks, or the clip is too short)")
             return clip_path
@@ -4964,24 +5016,354 @@ def punch_decide(clip_path, wr, trim, duration, tmp, scene_no, rep):
     return clip_path
 
 
-def quiet_scene_check(clip_path, scene_no, rep):
-    """A clip that should have NO speech: if Whisper hears real words, the made-up words are muted (the clip's sound is not mixed in).
-    True = muted."""
-    if not (WHISPER_ON and WHISPER_CHECK_QUIET_SCENES):
+_INTERJ = {"ha", "haha", "hahaha", "hah", "he", "hehe", "heh", "hmm", "hm", "mm", "mmm", "ah", "aha", "oh", "ooh", "uh", "um", "huh", "aww", "aw", "ahh", "ohh", "eh", "yeah", "mhm", "wow"}
+
+
+def speech_spans(heard, min_prob=0.35):
+    """Time spans (clip time) where made-up WORDS are spoken. Laughs, sighs and other interjections are not counted as words."""
+    spans = []
+    for w, a, b2, pr in heard:
+        toks = _w_norm(w)
+        if pr < min_prob or not toks or all(t in _INTERJ for t in toks):
+            continue
+        if spans and a - spans[-1][1] < 0.5:
+            spans[-1][1] = max(spans[-1][1], b2)
+        else:
+            spans.append([a, b2])
+    return [(max(a - 0.10, 0.0), b2 + 0.25) for a, b2 in spans[:30]]
+
+
+SFX_DIR = "assets/sfx"                 # v187: sound-effect files YOU add (mp3/wav). They fill the holes left where made-up words were silenced.
+SFX_FILL_ON = True
+SFX_FILL_ROOMTONE_IF_NONE = True       # no file fits: fill with a very quiet generated room tone (never dead silence)
+SFX_FILL_REL_AMBIENCE = -13.0          # dB under the clip's own average sound
+SFX_FILL_REL_ACTION = -9.0
+SFX_FILL_RULES = [                     # (words in the shot text, [file names that fit], kind)
+    (r"walk|enter|step|come in|came in|arriv|run|ran|stride|march|footstep|approach", ["footsteps", "footstep", "walking", "steps"], "action"),
+    (r"plate|dish|cup|spoon|fork|glass|bottle|cutlery|ceramic|clink", ["plate_clink", "clink", "dishes", "cutlery"], "action"),
+    (r"door|knock|gate", ["door_open", "door", "knock"], "action"),
+    (r"envelope|paper|letter|file|document|page|folder|newspaper", ["paper_rustle", "paper", "rustle"], "action"),
+    (r"laugh|chuckle|giggle|haha", ["group_laugh", "laugh", "laughter"], "action"),
+    (r"supermarket|market|store|shop|aisle|mall", ["supermarket_ambience", "supermarket", "market_ambience", "crowd_light"], "ambience"),
+    (r"street|road|outside|compound|yard|garden", ["street_ambience", "outdoor_ambience", "street", "outdoor"], "ambience"),
+    (r"office|hospital|school|church|hall", ["office_ambience", "room_tone", "ambience"], "ambience"),
+    (r".", ["room_tone", "roomtone", "ambience", "indoor_ambience"], "ambience"),
+]
+
+
+def sfx_find(names):
+    try:
+        have = {}
+        for fn in sorted(os.listdir(SFX_DIR)):
+            stem, ext = os.path.splitext(fn)
+            if ext.lower() in (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"):
+                have.setdefault(stem.lower(), os.path.join(SFX_DIR, fn))
+        for nm in names:
+            if nm in have:
+                return have[nm]
+        for nm in names:
+            for k, v in have.items():
+                if nm in k:
+                    return v
+    except Exception:
+        pass
+    return None
+
+
+def sfx_fill_plan(shot_text, spans):
+    """For every silenced span: the sound files that fit the shot (an ambience for the place and, if the action calls for it, one action sound).
+    Returns [(span_index, path, kind)]."""
+    t = (shot_text or "").lower()
+    picks = []
+    seen_kind = set()
+    for rx, names, kind in SFX_FILL_RULES:
+        if kind in seen_kind and kind == "ambience":
+            continue
+        if re.search(rx, t):
+            p = sfx_find(names)
+            if p and (p, kind) not in picks and len([1 for q in picks if q[1] == kind]) < (1 if kind == "ambience" else 1):
+                picks.append((p, kind)); seen_kind.add(kind)
+    return picks
+
+
+def gate_speech(clip_path, spans, out_path, shot_text=""):
+    """Copy of the clip where ONLY those time spans are silent (the picture and every other sound stay), and where a fitting natural sound
+    (assets/sfx/ files, else a quiet room tone) is laid into each hole. True when the file was made."""
+    try:
+        if not spans:
+            return False
+        expr = "+".join(f"between(t,{a:.2f},{b2:.2f})" for a, b2 in spans)
+        base = f"[0:a]volume=enable='{expr}':volume=0[g]"
+        fills, inputs, notes = [], [], []
+        if SFX_FILL_ON:
+            mean = mean_volume_db(clip_path)
+            mean = mean if mean is not None else -25.0
+            picks = sfx_fill_plan(shot_text, spans)
+            n_in = 0
+            for k, (a, b2) in enumerate(spans):
+                ln = b2 - a
+                if ln < 0.15:
+                    continue
+                srcs = [(p, kind) for p, kind in picks]
+                if not srcs and SFX_FILL_ROOMTONE_IF_NONE:
+                    srcs = [("__tone__", "ambience")]
+                for p, kind in srcs:
+                    rel = SFX_FILL_REL_AMBIENCE if kind == "ambience" else SFX_FILL_REL_ACTION
+                    if kind == "action" and ln < 0.5:
+                        continue
+                    gain = None
+                    if p == "__tone__":
+                        p = _roomtone_file()
+                        if not p:
+                            continue
+                    m = mean_volume_db(p)
+                    g_db = max(-45.0, min(30.0, mean + rel - (m if m is not None else -20.0)))
+                    inputs += ["-stream_loop", "-1", "-i", p]
+                    chain = f"volume={g_db:.1f}dB"
+                    idx = len(fills) + 1
+                    fi = min(0.08, ln / 3)
+                    fills.append(f"[{idx}:a]atrim=0:{ln:.3f},asetpts=PTS-STARTPTS,aformat=sample_rates=44100:channel_layouts=stereo,{chain},afade=t=in:st=0:d={fi:.2f},"
+                                 f"afade=t=out:st={max(ln - fi, 0):.3f}:d={fi:.2f},adelay={int(a * 1000)}|{int(a * 1000)}[f{idx}]")
+                    notes.append(("room tone" if os.path.basename(p) == "roomtone_generated.wav" else os.path.basename(p)) + f" @{a:.1f}-{b2:.1f}s")
+        if fills:
+            labels = "".join(f"[f{i + 1}]" for i in range(len(fills)))
+            fc = base + ";" + ";".join(fills) + f";[g]{labels}amix=inputs={len(fills) + 1}:normalize=0:duration=first[aout]"
+            # the inputs list was built in the same order as the fills
+            pr = subprocess.run(["ffmpeg", "-y", "-i", clip_path] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[aout]", "-c:v", "copy",
+                                "-c:a", "aac", "-b:a", "192k", out_path], capture_output=True, text=True, timeout=240)
+            if pr.returncode == 0 and os.path.exists(out_path) and probe_duration(out_path) > 0.5:
+                SFX_FILL_NOTES.extend(notes)
+                return True
+        pr = subprocess.run(["ffmpeg", "-y", "-i", clip_path, "-map", "0:v", "-map", "0:a?", "-c:v", "copy",
+                             "-af", f"volume=enable='{expr}':volume=0", "-c:a", "aac", "-b:a", "192k", out_path],
+                            capture_output=True, text=True, timeout=180)
+        return pr.returncode == 0 and os.path.exists(out_path) and probe_duration(out_path) > 0.5
+    except Exception:
         return False
+
+
+SFX_FILL_NOTES = []
+_ROOMTONE = []
+
+
+def _roomtone_file():
+    """A few seconds of very quiet generated room tone (filtered pink noise), made once. None if it cannot be made."""
+    try:
+        if _ROOMTONE:
+            return _ROOMTONE[0]
+        out = os.path.join(tempfile.gettempdir(), "roomtone_generated.wav")
+        pr = subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.5:sample_rate=44100:d=6", "-af", "lowpass=f=900,highpass=f=70",
+                             "-ac", "2", out], capture_output=True, text=True, timeout=60)
+        if pr.returncode == 0 and os.path.exists(out):
+            _ROOMTONE.append(out)
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def quiet_scene_check(clip_path, scene_no, rep, tmp=None, shot_text=""):
+    """A clip that should have NO speech: Whisper listens. Made-up WORDS are silenced word by word; the room sound, footsteps and laughter stay.
+    Returns the path of the clip to use (the same path when nothing was heard)."""
+    if not (WHISPER_ON and WHISPER_CHECK_QUIET_SCENES):
+        return clip_path
     try:
         heard = whisper_words(clip_path)
         if not heard:
-            return False
-        words = [h for h in heard if h[3] >= 0.5 and len(_w_norm(h[0])) > 0]
-        if len(words) >= 2:
-            txt = " ".join(h[0] for h in words)
-            rep["lines"].append(f"this shot has no spoken line but the clip says: \"{txt}\" -> muted")
-            print(f"scene {scene_no}: made-up speech in a silent shot muted: {txt[:60]!r}")
-            return True
+            return clip_path
+        spans = speech_spans(heard)
+        if not spans:
+            rep["lines"].append("quiet shot: nothing but sounds (no words) - kept as it is")
+            return clip_path
+        words = " ".join(h[0] for h in heard if h[3] >= 0.35)
+        out = os.path.join(tmp or tempfile.gettempdir(), f"s{scene_no}_gated.mp4")
+        del SFX_FILL_NOTES[:]
+        if gate_speech(clip_path, spans, out, shot_text):
+            rep["lines"].append(("natural sound laid into the holes: " + ", ".join(SFX_FILL_NOTES[:6])) if SFX_FILL_NOTES else "no sound file fits: holes left silent")
+            rep["lines"].append(f"this shot has no spoken line but the clip says: \"{words}\" -> only those words silenced ("
+                                + ", ".join(f"{a:.1f}-{b2:.1f}s" for a, b2 in spans) + "); the other sounds stay")
+            print(f"scene {scene_no}: made-up words silenced word by word, other sounds kept: {words[:60]!r}")
+            return out
     except Exception as e:
         print(f"::warning::scene {scene_no}: quiet-scene check skipped ({str(e)[:120]})")
-    return False
+    return clip_path
+
+# ===================== v186: THE SCORE (mood music under the film) =====================
+# Music files YOU add in assets/music/ (mp3/wav/m4a/ogg). A mood uses the first file it finds from its list; no file at all = no music (nothing is made up).
+MUSIC_SCORE_ON = os.environ.get("MUSIC_SCORE", "1") != "0"
+SCORE_REL_DB = -15.0          # music level under the film's average sound (quiet moments); it ducks about 10 dB lower under voices
+SCORE_DUCK_RATIO = 8.0
+SCORE_DROP_PAD_BEFORE = 0.30  # the music is gone this long before a shock line starts
+SCORE_DROP_PAD_AFTER = 0.40   # ...and stays gone this long after it ends, then swells back
+SCORE_SWELL_SECONDS = 1.6
+SCORE_MAX_DROPS = 3
+SCORE_MOODS = ["calm", "tense", "suspense", "romance", "sad", "comedy", "hopeful"]
+SCORE_FILES = {
+    "calm": ["calm_ambient", "calm", "ambient", "default"],
+    "tense": ["drama_tension", "tension", "tense", "drama", "suspense_dark", "suspense"],
+    "suspense": ["suspense_dark", "suspense", "mysterious", "drama_tension", "tense"],
+    "romance": ["romance_soft", "romance", "love", "hopeful", "calm_ambient", "calm"],
+    "sad": ["sad_piano", "sad", "piano", "drama_tension", "calm_ambient"],
+    "comedy": ["comedy_light", "comedy", "light", "hopeful", "calm_ambient"],
+    "hopeful": ["hopeful", "calm_ambient", "romance_soft", "calm"],
+}
+SCORE_WORDS = {
+    "tense": r"truth|father|dna|lie|liar|angry|anger|shout|scream|how dare|betray|cheat|affair|slap|fight|threat|kill|police|never forgive|neither of them",
+    "suspense": r"secret|hidden|footstep|dark|night|whisper|follow|watching|sneak|silence|creep",
+    "romance": r"love|crush|kiss|blush|beautiful|handsome|date|marry|heart|my dear|sweet|nice meeting|nice to meet|smile",
+    "sad": r"tears|cry|crying|sob|sorry|funeral|died|death|miss you|goodbye|mistake|alone|hurt|pain|heartbroken|never betrayed",
+    "comedy": r"laugh|joke|funny|haha|giggle|silly|prank|pickup line|chuckle|grin",
+    "hopeful": r"thank you|forgive|happy|success|proud|blessing|congratulat|new beginning|together",
+}
+SCORE_PEAK_WORDS = r"dna|not (?:the )?father|neither of them|never betrayed|who is the real|you cheated|divorce|i am pregnant|she is dead|he is dead|get out|i hate you|it is over|i quit|you are fired"
+
+
+def score_find_file(mood):
+    """The music file for a mood, or None. Looks in assets/music/ for the names in SCORE_FILES[mood], then any file at all."""
+    try:
+        have = {}
+        for fn in sorted(os.listdir(MUSIC_DIR)):
+            stem, ext = os.path.splitext(fn)
+            if ext.lower() in (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"):
+                have.setdefault(stem.lower(), os.path.join(MUSIC_DIR, fn))
+        if not have:
+            return None
+        for nm in SCORE_FILES.get(mood, []) + SCORE_FILES["calm"]:
+            if nm in have:
+                return have[nm]
+        return have[sorted(have)[0]]
+    except Exception:
+        return None
+
+
+def score_rule_mood(text):
+    t = (text or "").lower()
+    best, bs = "calm", 0
+    for mood, rx in SCORE_WORDS.items():
+        n = len(re.findall(rx, t))
+        if n > bs:
+            best, bs = mood, n
+    return best
+
+
+def score_gemini_plan(scenes_info):
+    """Gemini READS the scenes (never makes sound) and picks one mood per scene from a fixed list, and the scenes whose last line is a shock moment.
+    Returns {"moods": {scene: mood}, "peaks": [scene, ...]} or None."""
+    keys = [k.strip() for k in (os.environ.get("GEMINI_API_KEYS", "") + "," + os.environ.get("GEMINI_API_KEY", "")).split(",") if k.strip()]
+    if not keys or not GEMINI_JUDGE_ON:
+        return None
+    try:
+        body_txt = "\n".join(f"SCENE {n}: {txt[:420]}" for n, txt in scenes_info)
+        prompt = (
+            "You are the music supervisor of a Nollywood-style short film. For each scene pick ONE mood for the background music, from exactly this list: "
+            + ", ".join(SCORE_MOODS) + ". Also list the scene numbers where a line lands as a SHOCK (a big reveal or blow) so the music should go silent for that line (at most 3).\n\n"
+            + body_txt + '\n\nAnswer with JSON only: {"moods":{"1":"calm","2":"tense"},"peaks":[2]}'
+        )
+        body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}}
+        for model in GEMINI_JUDGE_MODELS:
+            for key in keys:
+                try:
+                    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}", json=body, timeout=90)
+                    if r.status_code != 200:
+                        continue
+                    txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    js = json.loads(re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip())
+                    moods = {int(k): str(v).lower().strip() for k, v in (js.get("moods") or {}).items() if str(v).lower().strip() in SCORE_MOODS}
+                    peaks = [int(x) for x in (js.get("peaks") or []) if str(x).isdigit()][:SCORE_MAX_DROPS]
+                    if moods:
+                        return {"moods": moods, "peaks": peaks}
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+def score_plan(scene_infos):
+    """scene_infos = [(scene_no, start, length, said_text, scene_text, line_times)] with line_times = [(start, end)] in FILM time.
+    Returns (segments, drops, notes): segments = [(mood, t0, t1)], drops = [(t0, t1)]."""
+    notes = []
+    g = score_gemini_plan([(n, (said + " " + st).strip()) for n, _s, _l, said, st, _lt in scene_infos])
+    moods, peaks = {}, set()
+    for n, s, ln, said, st, lt in scene_infos:
+        moods[n] = score_rule_mood(said + " " + st)
+        if re.search(SCORE_PEAK_WORDS, said.lower()):
+            peaks.add(n)
+    if g:
+        moods.update(g["moods"]); peaks = set(g["peaks"]) or peaks
+        notes.append("moods chosen by Gemini (it only picked labels; it makes no sound)")
+    else:
+        notes.append("moods chosen by word rules (Gemini not used)")
+    segs = []
+    for n, s, ln, said, st, lt in scene_infos:
+        m = moods.get(n, "calm")
+        if segs and segs[-1][0] == m and abs(segs[-1][2] - s) < 0.3:
+            segs[-1] = (m, segs[-1][1], s + ln)
+        else:
+            segs.append((m, s, s + ln))
+    drops = []
+    for n, s, ln, said, st, lt in scene_infos:
+        if n in peaks and lt and len(drops) < SCORE_MAX_DROPS:
+            a, e = lt[-1]
+            drops.append((max(a - SCORE_DROP_PAD_BEFORE, s), e + SCORE_DROP_PAD_AFTER))
+            notes.append(f"scene {n}: music drops for the shock line at {drops[-1][0]:.1f}-{drops[-1][1]:.1f}s")
+    return segs, drops, notes
+
+
+def score_film(joined_path, scene_infos, tmp):
+    """Mix the mood music under the film (it ducks under voices and drops at shock lines). Returns the path of the film to use."""
+    if not MUSIC_SCORE_ON or not scene_infos:
+        return joined_path
+    try:
+        if not any(score_find_file(m) for m in SCORE_MOODS):
+            print("music score: no music files in assets/music/ - add mp3 files (calm_ambient, drama_tension, romance_soft, suspense_dark, comedy_light, sad_piano) to get a score")
+            return joined_path
+        segs, drops, notes = score_plan(scene_infos)
+        total = probe_duration(joined_path)
+        film_mean = mean_volume_db(joined_path)
+        if film_mean is None:
+            film_mean = -20.0
+        target = film_mean + SCORE_REL_DB
+        inputs, chains, outs = [], [], []
+        for k, (mood, t0, t1) in enumerate(segs):
+            src = score_find_file(mood)
+            if not src:
+                continue
+            start = max(t0 - 0.6, 0.0)
+            length = min(t1 + 1.2, total) - start
+            if length < 1.0:
+                continue
+            mean = mean_volume_db(src)
+            gain = max(-30.0, min(30.0, target - mean)) if mean is not None else -15.0
+            idx = len(inputs) // 4 + 1
+            inputs += ["-stream_loop", "-1", "-i", src]
+            fi, fo = min(1.4, length / 3), min(1.6, length / 3)
+            chains.append(f"[{idx}:a]atrim=0:{length:.3f},asetpts=PTS-STARTPTS,aformat=sample_rates=44100:channel_layouts=stereo,volume={gain:.1f}dB,"
+                          f"afade=t=in:st=0:d={fi:.2f},afade=t=out:st={max(length - fo, 0):.3f}:d={fo:.2f},adelay={int(start * 1000)}|{int(start * 1000)}[m{k}]")
+            outs.append(f"[m{k}]")
+            notes.append(f"{mood}: {os.path.basename(src)} {t0:.1f}-{t1:.1f}s")
+        if not outs:
+            return joined_path
+        bed = f"{''.join(outs)}amix=inputs={len(outs)}:normalize=0:duration=longest[bed0]" if len(outs) > 1 else f"{outs[0]}anull[bed0]"
+        last = "bed0"
+        for j, (a, e) in enumerate(drops):
+            g = (f"if(lt(t,{a:.2f}),1,if(lt(t,{a + 0.30:.2f}),1-0.97*(t-{a:.2f})/0.30,if(lt(t,{e:.2f}),0.03,"
+                 f"if(lt(t,{e + SCORE_SWELL_SECONDS:.2f}),0.03+0.97*(t-{e:.2f})/{SCORE_SWELL_SECONDS},1))))")
+            bed += f";[{last}]volume='{g}':eval=frame[bed{j + 1}]"
+            last = f"bed{j + 1}"
+        fc = (";".join(chains) + ";" + bed + f";[0:a]asplit=2[voice][side];[{last}][side]sidechaincompress=threshold=0.03:ratio={SCORE_DUCK_RATIO:g}:attack=15:release=600[duck];"
+              "[voice][duck]amix=inputs=2:normalize=0:duration=first[aout]")
+        out = os.path.join(tmp, "scored.mp4")
+        pr = subprocess.run(["ffmpeg", "-y", "-i", joined_path] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[aout]", "-c:v", "copy",
+                            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-t", f"{total:.3f}", out], capture_output=True, text=True, timeout=900)
+        if pr.returncode == 0 and os.path.exists(out) and probe_duration(out) > 0.5:
+            print("music score: " + "; ".join(notes))
+            return out
+        print("::warning::music score not added (" + (pr.stderr or "")[-900:].replace("\n", " ") + ")")
+    except Exception as e:
+        print(f"::warning::music score skipped ({str(e)[:160]})")
+    return joined_path
+
 
 
 def build_clip_segment(scene_index, clip_path, audio_path, duration, sub_text, tmp, segment_path, next_frame=None, native=False, trim=0.0, mix_sound=True, sound_vol=None, tts_off=False):
@@ -5955,12 +6337,17 @@ def main():
                                         duration = _se
                             if WHISPER_ON:
                                 trim, duration, _wr = whisper_decide(clip_path, [(str(l.get("speaker") or ""), str(l.get("text") or "")) for l in sub_lines], trim, duration, scene_num, _rep)
+                                try:
+                                    if _wr and _wr.get("ok"):
+                                        SCENE_LINE_TIMES[int(scene_num)] = [(max(a - trim, 0.0), max(e - trim, 0.0)) for a, e in zip(_wr["line_starts"], _wr["line_ends"]) if a is not None and e is not None]
+                                except Exception:
+                                    pass
                                 if PUNCH_ON and _wr:
                                     clip_path = punch_decide(clip_path, _wr, trim, duration, tmp, scene_num, _rep)
                             CAPTION_TIMING.pop(f"c{i:03d}", None)          # the words are timed by the model's voice now, not by the TTS file
                             print(f"scene {scene_num}: talking scene - the clip's own voices are used (cut {trim:.2f}s of quiet start)")
                         if not native and not sub_lines:
-                            _mute_clip = quiet_scene_check(clip_path, scene_num, _rep)
+                            clip_path = quiet_scene_check(clip_path, scene_num, _rep, tmp, scene_text_for_judge(scene) + " " + str(scene.get("location") or ""))
                         try:
                             _jf = gemini_judge(_orig_clip, scene_num, [(str(l.get("speaker") or ""), str(l.get("text") or "")) for l in sub_lines], scene_text_for_judge(scene), _rep)
                             if _jf is not None:
@@ -6056,7 +6443,7 @@ def main():
             # v66: the scenes are joined with ONE clean re-encode (not a stream copy): every join gets continuous timestamps,
             # the same frame rate/size/pixel format/aspect, and no audio-priming gap, so no player can hiccup at a cut.
             run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", final_list,
-                 "-vf", f"scale={WIDTH}:{HEIGHT}:flags=lanczos,setsar=1,fps={FPS},format=yuv420p",
+                 "-vf", f"scale={WIDTH}:{HEIGHT}:flags=lanczos,setsar=1,fps={FPS}" + ("," + CINE_GRADE_VF if (CINE_GRADE_ON and clip_by_scene) else "") + ",format=yuv420p",
                  "-af", "aresample=async=1:first_pts=0,aformat=sample_rates=44100:channel_layouts=stereo",
                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(FPS),
                  "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
@@ -6072,6 +6459,20 @@ def main():
                 publish_captions(caption_cues, episode_id, tmp)
             except Exception as e:
                 print(f"::warning::captions not saved ({str(e)[:100]})")
+            if clip_by_scene and MUSIC_SCORE_ON:
+                try:
+                    _infos = []
+                    for _sc in scenes:
+                        _n = int(_sc["scene_number"])
+                        if _n not in scene_spans:
+                            continue
+                        _s0, _ln = scene_spans[_n]
+                        _said = " ".join(str(l.get("text") or "") for l in lines_by_scene.get(_n, []))
+                        _lt = [(_s0 + a, _s0 + e) for a, e in SCENE_LINE_TIMES.get(_n, [])]
+                        _infos.append((_n, _s0, _ln, _said, scene_text_for_judge(_sc), _lt))
+                    joined_path = score_film(joined_path, _infos, tmp)
+                except Exception as e:
+                    print(f"::warning::music score skipped ({str(e)[:120]})")
             final_path = os.path.join(tmp, "final.mp4")
             master_audio_and_music(joined_path, final_path)
             public_url = None
