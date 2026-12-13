@@ -159,7 +159,49 @@ def audio_seconds(p):
 
 
 # ------------------------------------------------------------------ pictures
-def get_picture(prompt, seed, dest):
+AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
+AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
+_AG = {'n': 0}
+
+
+def agnes_picture(prompt, dest, ref_urls=None):
+    """Agnes Image (the same free picture model the film factory uses): 9:16, keys are tried one after the other.
+    ref_urls makes the same person look the same in every picture."""
+    if not AGNES_KEYS:
+        return None
+    body = {'model': 'agnes-image-2.1-flash', 'prompt': prompt[:1700], 'size': '1K', 'ratio': '9:16'}
+    if ref_urls:
+        body['prompt'] = ('Use the reference picture(s) for the exact same character face, skin tone, hair and outfit. Scene: ' + prompt)[:1700]
+        body['extra_body'] = {'image': list(ref_urls), 'response_format': 'b64_json'}
+    else:
+        body['return_base64'] = True
+    for rnd in range(2):
+        for _ in range(len(AGNES_KEYS)):
+            key = AGNES_KEYS[_AG['n'] % len(AGNES_KEYS)]; _AG['n'] += 1
+            try:
+                r = requests.post(AGNES_URL, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}, json=body, timeout=170)
+                if r.status_code != 200:
+                    print('agnes', r.status_code, r.text[:120]); continue
+                d = (r.json().get('data') or [{}])[0]
+                if d.get('b64_json'):
+                    raw = base64.b64decode(re.sub(r'^data:[^,]+,', '', d['b64_json']))
+                elif d.get('url'):
+                    raw = requests.get(d['url'], timeout=90).content
+                else:
+                    print('agnes gave no picture'); continue
+                if len(raw) > 5000:
+                    open(dest, 'wb').write(raw)
+                    return dest
+            except Exception as e:
+                print('agnes try failed', str(e)[:120])
+        time.sleep(8)
+    return None
+
+
+def get_picture(prompt, seed, dest, ref_urls=None):
+    p = agnes_picture(prompt, dest, ref_urls)
+    if p:
+        return p
     url = 'https://image.pollinations.ai/prompt/' + urllib.parse.quote(prompt[:700]) + f'?width=1080&height=1920&seed={seed}&nologo=true&model=flux'
     for i in range(3):
         try:
@@ -212,12 +254,21 @@ def main(job_id):
     ratio, audio, dur, times = best
     note = f'lyric match {ratio:.0%}' + ('' if ratio >= 0.35 else ' (low: the highlight timing is estimated)')
     pictures = {}
+    extra_files = []
     if mode == 'pictures':
         look = str(job.get('picture_style') or 'cinematic, warm light, film look')
         who = str(job.get('character_look') or '')
+        refs = None
         for si, sec in enumerate(job.get('sections') or []):
             pr = f"{sec.get('scene') or title}, {who}, {look}, vertical, no text, no letters, no watermark".replace(', ,', ',')
-            pictures[si] = get_picture(pr, 1000 + si * 7, os.path.join(W, f'pic{si}.jpg'))
+            pictures[si] = get_picture(pr, 1000 + si * 7, os.path.join(W, f'pic{si}.jpg'), refs)
+            if refs is None and who and pictures[si] and AGNES_KEYS:     # the first picture becomes the face/outfit reference for the rest
+                try:
+                    rp = f'songs/{job_id}_ref.jpg'
+                    sb_put(rp, open(pictures[si], 'rb').read(), 'image/jpeg')
+                    refs = [public_url(rp)]; extra_files.append(rp)
+                except Exception as e:
+                    print('reference not saved', e)
         missing = sum(1 for v in pictures.values() if not v)
         if missing:
             note += f'; {missing} picture(s) could not be made, a colour background was used'
@@ -242,7 +293,7 @@ def main(job_id):
         print('telegram video failed', e)
     if ok:
         tell(f'✅ Channel A: "{title}" is on YouTube ({info["seconds"]} s, {mode}, {note}).\n{r.text[:200]}')
-        sb_delete([f'songs/{job_id}.json', f'songs/{job_id}.status.json', path] + files)
+        sb_delete([f'songs/{job_id}.json', f'songs/{job_id}.status.json', path] + files + extra_files)
     else:
         tell(f'⚠️ The song video "{title}" was made but the YouTube upload failed ({r.status_code}): {r.text[:300]}\nVideo: {url}')
         sys.exit(1)
