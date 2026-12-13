@@ -66,6 +66,77 @@ def lyrics_for_model(job):
     return "\n".join(parts).strip()
 
 
+def api_paths():
+    try:
+        return ", ".join(sorted(json.loads(http("GET", API + "/openapi.json", timeout=15)).get("paths", {}).keys()))[:700]
+    except Exception:
+        return "(could not read /openapi.json)"
+
+
+def generate_audio():
+    """ACE-Step 1.5 REST api: POST /release_task -> POST /query_result (0 running, 1 done, 2 failed) -> GET /v1/audio?path=..."""
+    secs = int(max(60, min(200, float(JOB.get("minutes") or 3) * 60)))
+    body = {"prompt": str(JOB.get("style_tags") or "uplifting pop, clear vocals"), "lyrics": lyrics_for_model(JOB), "audio_duration": secs,
+            "vocal_language": "en", "thinking": False, "use_cot_caption": False, "use_cot_language": False,
+            "inference_steps": 8, "batch_size": 2, "use_random_seed": True, "audio_format": "mp3"}
+    if JOB.get("bpm"):
+        body["bpm"] = int(JOB["bpm"])
+    status("running", note=f"model server ready, singing {secs} seconds (the first song also loads the model, about 10 minutes)")
+    items = None
+    for attempt in range(3):
+        try:
+            try:
+                sub = json.loads(http("POST", API + "/release_task", body, timeout=180))
+            except urllib.error.HTTPError as he:
+                if he.code == 404:
+                    raise RuntimeError("the server has no /release_task. Its paths are: " + api_paths())
+                raise
+            d = sub.get("data") if isinstance(sub.get("data"), dict) else sub
+            tid = d.get("task_id") or sub.get("task_id")
+            if not tid:
+                raise RuntimeError("no task id in the answer: " + json.dumps(sub)[:300])
+            t1 = time.time()
+            while time.time() - t1 < 40 * 60:
+                time.sleep(8)
+                js = json.loads(http("POST", API + "/query_result", {"task_id_list": [tid]}, timeout=90))
+                arr = js.get("data") or []
+                it = arr[0] if arr else {}
+                st = it.get("status")
+                if st == 1:
+                    res = it.get("result")
+                    res = json.loads(res) if isinstance(res, str) else res
+                    items = res if isinstance(res, list) else [res]
+                    break
+                if st == 2:
+                    raise RuntimeError("generation failed: " + json.dumps(it)[:600])
+            if items:
+                break
+            raise RuntimeError("generation took longer than 40 minutes")
+        except Exception as ex:
+            print("attempt", attempt + 1, "failed:", ex, flush=True)
+            if attempt == 0:
+                body["batch_size"] = 1          # less memory on the second try
+            if attempt == 2 or "has no /release_task" in str(ex):
+                raise
+            time.sleep(10)
+    urls = [x.get("file") for x in items if isinstance(x, dict) and x.get("file")]
+    if not urls:
+        raise RuntimeError("the model answered but gave no audio file: " + json.dumps(items)[:400])
+    files = []
+    for n, p in enumerate(urls[:2], 1):
+        url = p if p.startswith("http") else API + (p if p.startswith("/") else "/" + p)
+        data = urllib.request.urlopen(urllib.request.Request(url), timeout=300).read()
+        if len(data) < 20000:
+            continue
+        name = f"songs/{JOB['id']}_{n}.mp3"
+        put(name, data, "audio/mpeg")
+        files.append(name)
+    if not files:
+        raise RuntimeError("audio files were empty")
+    return files
+
+
+
 try:
     status("running", note="started")
     out = sh("nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader", check=False)
@@ -100,60 +171,8 @@ try:
     if not up:
         raise RuntimeError("the ACE-Step server did not start in 40 minutes. Log end:\n" + server_log_tail())
 
-    secs = int(max(60, min(200, float(JOB.get("minutes") or 3) * 60)))
-    body = {"caption": str(JOB.get("style_tags") or "uplifting pop, clear vocals"), "lyrics": lyrics_for_model(JOB), "audio_duration": secs,
-            "vocal_language": "en", "thinking": False, "use_cot_caption": False, "use_cot_language": False, "use_format": False,
-            "inference_steps": 8, "batch_size": 2, "use_random_seed": True, "audio_format": "mp3"}
-    if JOB.get("bpm"):
-        body["bpm"] = int(JOB["bpm"])
-    status("running", note=f"model ready, singing {secs} seconds")
-    result = None
-    for attempt in range(3):
-        try:
-            sub = json.loads(http("POST", API + "/v1/music/generate", body, timeout=120))
-            jid = (sub.get("data") or sub).get("job_id") or sub.get("job_id")
-            if not jid:
-                raise RuntimeError("no job id in answer: " + json.dumps(sub)[:300])
-            t1 = time.time()
-            while time.time() - t1 < 25 * 60:
-                time.sleep(6)
-                js = json.loads(http("GET", API + "/v1/jobs/" + str(jid), timeout=60))
-                js = js.get("data") or js
-                st = js.get("status")
-                if st == "succeeded":
-                    result = js.get("result") or {}
-                    break
-                if st == "failed":
-                    raise RuntimeError("generation failed: " + str(js.get("error"))[:600])
-            if result:
-                break
-            raise RuntimeError("generation took longer than 25 minutes")
-        except Exception as ex:
-            print("attempt", attempt + 1, "failed:", ex, flush=True)
-            if attempt == 0:
-                body["batch_size"] = 1          # less memory on the second try
-            if attempt == 2:
-                raise
-            time.sleep(10)
-
-    paths = list(result.get("audio_paths") or [])
-    for k in ("first_audio_path", "second_audio_path"):
-        if result.get(k) and result[k] not in paths:
-            paths.append(result[k])
-    if not paths:
-        raise RuntimeError("the model answered but gave no audio: " + json.dumps(result)[:400])
-    files = []
-    for n, p in enumerate(paths[:2], 1):
-        url = p if p.startswith("http") else API + (p if p.startswith("/") else "/" + p)
-        data = urllib.request.urlopen(urllib.request.Request(url), timeout=300).read()
-        if len(data) < 20000:
-            continue
-        name = f"songs/{JOB['id']}_{n}.mp3"
-        put(name, data, "audio/mpeg")
-        files.append(name)
-    if not files:
-        raise RuntimeError("audio files were empty")
-    status("done", files=files, seconds=secs, seed=result.get("seed_value"))
+    files = generate_audio()
+    status("done", files=files, seconds=int(max(60, min(200, float(JOB.get("minutes") or 3) * 60))))
     try:
         srv.terminate()
     except Exception:
