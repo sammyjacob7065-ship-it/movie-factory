@@ -32,6 +32,11 @@ on:
         required: false
         default: 'public'
         type: string
+      agnes_keys:
+        description: 'Agnes picture keys, separated by commas (for songs with pictures)'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: song-video
@@ -43,11 +48,12 @@ jobs:
     timeout-minutes: 150
     env:
       JOB: ${{ inputs.job }}
-      TG_TOKEN: ${{ inputs.tg_token || secrets.TELEGRAM_BOT_TOKEN }}
-      TG_CHAT: ${{ inputs.tg_chat || secrets.TELEGRAM_CHAT_ID }}
+      TG_TOKEN: ${{ inputs.tg_token }}
+      TG_CHAT: ${{ inputs.tg_chat }}
       YT_TOKEN: ${{ inputs.yt_token }}
       YT_URL: ${{ inputs.yt_url }}
       YT_PRIVACY: ${{ inputs.privacy }}
+      AGNES_KEYS: ${{ inputs.agnes_keys }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -57,12 +63,15 @@ jobs:
         run: |
           [ -n "$TG_TOKEN" ] && echo "::add-mask::$TG_TOKEN" || true
           [ -n "$YT_TOKEN" ] && echo "::add-mask::$YT_TOKEN" || true
+          for k in $(echo "$AGNES_KEYS" | tr ',' ' '); do echo "::add-mask::$k"; done
       - name: Make sure ffmpeg is there
         run: |
           command -v ffmpeg >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y --no-install-recommends ffmpeg; }
           ffmpeg -version | head -1
       - name: Install Python packages
-        run: pip install --quiet kaggle requests numpy pillow faster-whisper
+        run: |
+          pip install --quiet kaggle six python-dateutil python-slugify tqdm urllib3 certifi requests numpy pillow faster-whisper
+          python -c "import six, dateutil, slugify, tqdm, urllib3, certifi, requests, numpy, PIL, faster_whisper; print('packages ok')"
       - name: Download fonts
         run: |
           mkdir -p scripts/song/fonts
