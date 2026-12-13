@@ -43,8 +43,8 @@ jobs:
     timeout-minutes: 150
     env:
       JOB: ${{ inputs.job }}
-      TG_TOKEN: ${{ inputs.tg_token }}
-      TG_CHAT: ${{ inputs.tg_chat }}
+      TG_TOKEN: ${{ inputs.tg_token || secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT: ${{ inputs.tg_chat || secrets.TELEGRAM_CHAT_ID }}
       YT_TOKEN: ${{ inputs.yt_token }}
       YT_URL: ${{ inputs.yt_url }}
       YT_PRIVACY: ${{ inputs.privacy }}
