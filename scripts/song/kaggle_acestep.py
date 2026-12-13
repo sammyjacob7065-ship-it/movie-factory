@@ -1,0 +1,165 @@
+"""Runs on a Kaggle GPU. Makes the whole song in ONE go with ACE-Step 1.5 (no 60 second limit, no stitched joins),
+uploads the finished mp3 file(s) to Supabase and writes a small status file the GitHub job is watching.
+The GitHub job fills in __JOBB64__ / __SBURL__ / __SBKEY__ / __BUCKET__ before it pushes this file to Kaggle."""
+import base64, json, os, shutil, subprocess, sys, time, traceback, urllib.parse, urllib.request
+
+JOB = json.loads(base64.b64decode("__JOBB64__").decode("utf-8"))
+SB_URL = "__SBURL__"; SB_KEY = "__SBKEY__"; BUCKET = "__BUCKET__"
+W = "/kaggle/working"
+REPO = W + "/ACE-Step-1.5"
+API = "http://127.0.0.1:8001"
+SLOG = W + "/api.log"
+log_tail = []
+
+
+def put(path, data, ctype):
+    req = urllib.request.Request(f"{SB_URL}/storage/v1/object/{BUCKET}/{path}", data=data, method="POST",
+                                 headers={"apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY, "Content-Type": ctype, "x-upsert": "true"})
+    urllib.request.urlopen(req, timeout=600).read()
+
+
+def status(state, **kw):
+    body = {"job": JOB["id"], "state": state, "time": time.time(), **kw}
+    try:
+        put(f"songs/{JOB['id']}.status.json", json.dumps(body).encode(), "application/json")
+    except Exception as e:
+        print("status not saved:", e)
+
+
+def sh(cmd, env=None, cwd=None, check=True, tail=2500):
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    print("$", cmd, flush=True)
+    p = subprocess.run(cmd, shell=True, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    out = p.stdout or ""
+    print(out[-tail:], flush=True)
+    log_tail.append(out[-1500:])
+    if check and p.returncode != 0:
+        raise RuntimeError(f"command failed ({p.returncode}): {cmd[:120]}\n" + out[-1500:])
+    return out
+
+
+def http(method, url, body=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def server_log_tail(n=1800):
+    try:
+        return open(SLOG, errors="ignore").read()[-n:]
+    except Exception:
+        return ""
+
+
+def lyrics_for_model(job):
+    tag = {"verse": "verse", "chorus": "chorus", "hook": "chorus", "bridge": "bridge", "outro": "outro", "intro": "intro",
+           "pre-chorus": "pre-chorus", "prechorus": "pre-chorus"}
+    parts = []
+    for sec in job.get("sections") or []:
+        nm = str(sec.get("name") or "verse").lower().strip()
+        parts.append("[" + tag.get(nm, "verse") + "]")
+        parts += [str(x).strip() for x in sec.get("lines") or [] if str(x).strip()]
+        parts.append("")
+    return "\n".join(parts).strip()
+
+
+try:
+    status("running", note="started")
+    out = sh("nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader", check=False)
+    if not out.strip() or "failed" in out.lower() or "no devices" in out.lower():
+        raise RuntimeError("No GPU attached to this Kaggle run. nvidia-smi said: " + out[:200])
+    status("running", note="gpu ok: " + out.strip()[:80])
+
+    os.chdir(W)
+    sh("pip install -q uv")
+    if not os.path.isdir(REPO):
+        sh("git clone --depth 1 https://github.com/ACE-Step/ACE-Step-1.5.git", cwd=W)
+    status("running", note="installing ACE-Step (about 5 minutes)")
+    sh("uv sync", cwd=REPO, tail=3500)
+
+    env = {"ACESTEP_API_HOST": "127.0.0.1", "ACESTEP_API_PORT": "8001", "ACESTEP_CONFIG_PATH": "acestep-v15-turbo",
+           "ACESTEP_LM_MODEL_PATH": "acestep-5Hz-lm-0.6B", "ACESTEP_LM_BACKEND": "pt", "ACESTEP_USE_FLASH_ATTENTION": "false",
+           "ACESTEP_QUEUE_WORKERS": "1", "HF_HUB_ENABLE_HF_TRANSFER": "0"}
+    e = dict(os.environ); e.update(env)
+    srv = subprocess.Popen("uv run acestep-api", shell=True, cwd=REPO, env=e, stdout=open(SLOG, "w"), stderr=subprocess.STDOUT)
+    status("running", note="starting the music model (first start downloads it, about 10 minutes)")
+    up = False
+    t0 = time.time()
+    while time.time() - t0 < 40 * 60:
+        if srv.poll() is not None:
+            raise RuntimeError("the ACE-Step server stopped while starting. Log end:\n" + server_log_tail())
+        try:
+            http("GET", API + "/health", timeout=5)
+            up = True
+            break
+        except Exception:
+            time.sleep(10)
+    if not up:
+        raise RuntimeError("the ACE-Step server did not start in 40 minutes. Log end:\n" + server_log_tail())
+
+    secs = int(max(60, min(200, float(JOB.get("minutes") or 3) * 60)))
+    body = {"caption": str(JOB.get("style_tags") or "uplifting pop, clear vocals"), "lyrics": lyrics_for_model(JOB), "audio_duration": secs,
+            "vocal_language": "en", "thinking": False, "use_cot_caption": False, "use_cot_language": False, "use_format": False,
+            "inference_steps": 8, "batch_size": 2, "use_random_seed": True, "audio_format": "mp3"}
+    if JOB.get("bpm"):
+        body["bpm"] = int(JOB["bpm"])
+    status("running", note=f"model ready, singing {secs} seconds")
+    result = None
+    for attempt in range(3):
+        try:
+            sub = json.loads(http("POST", API + "/v1/music/generate", body, timeout=120))
+            jid = (sub.get("data") or sub).get("job_id") or sub.get("job_id")
+            if not jid:
+                raise RuntimeError("no job id in answer: " + json.dumps(sub)[:300])
+            t1 = time.time()
+            while time.time() - t1 < 25 * 60:
+                time.sleep(6)
+                js = json.loads(http("GET", API + "/v1/jobs/" + str(jid), timeout=60))
+                js = js.get("data") or js
+                st = js.get("status")
+                if st == "succeeded":
+                    result = js.get("result") or {}
+                    break
+                if st == "failed":
+                    raise RuntimeError("generation failed: " + str(js.get("error"))[:600])
+            if result:
+                break
+            raise RuntimeError("generation took longer than 25 minutes")
+        except Exception as ex:
+            print("attempt", attempt + 1, "failed:", ex, flush=True)
+            if attempt == 0:
+                body["batch_size"] = 1          # less memory on the second try
+            if attempt == 2:
+                raise
+            time.sleep(10)
+
+    paths = list(result.get("audio_paths") or [])
+    for k in ("first_audio_path", "second_audio_path"):
+        if result.get(k) and result[k] not in paths:
+            paths.append(result[k])
+    if not paths:
+        raise RuntimeError("the model answered but gave no audio: " + json.dumps(result)[:400])
+    files = []
+    for n, p in enumerate(paths[:2], 1):
+        url = p if p.startswith("http") else API + (p if p.startswith("/") else "/" + p)
+        data = urllib.request.urlopen(urllib.request.Request(url), timeout=300).read()
+        if len(data) < 20000:
+            continue
+        name = f"songs/{JOB['id']}_{n}.mp3"
+        put(name, data, "audio/mpeg")
+        files.append(name)
+    if not files:
+        raise RuntimeError("audio files were empty")
+    status("done", files=files, seconds=secs, seed=result.get("seed_value"))
+    try:
+        srv.terminate()
+    except Exception:
+        pass
+except Exception as e:
+    err = (str(e) + "\n--- server log ---\n" + server_log_tail(900) + "\n--- steps ---\n" + "\n".join(log_tail)[-700:])[-2400:]
+    status("failed", error=err)
+    traceback.print_exc()
+    sys.exit(1)

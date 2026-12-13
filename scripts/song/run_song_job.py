@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Story song, start to finish (runs on GitHub Actions):
+   job json (Supabase) -> Kaggle GPU makes the whole song with ACE-Step -> Whisper times the words against the KNOWN lyrics
+   -> lyric video (full-screen lyrics + yellow highlight, or pictures + captions) -> Supabase -> YouTube channel A -> Telegram.
+usage: python scripts/song/run_song_job.py <job id>
+env:   SUPABASE_URL SUPABASE_SERVICE_KEY SUPABASE_BUCKET  KAGGLE_USERNAME + (KAGGLE_KEY or KAGGLE_API_TOKEN)
+       TG_TOKEN TG_CHAT  YT_URL YT_TOKEN  [YT_PRIVACY=public]"""
+import base64, json, os, pathlib, re, subprocess, sys, time, traceback, urllib.parse
+
+import requests
+
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
+import lyricvideo as lv
+
+clean = lambda s: re.sub(r'\s+', '', s or '')
+SB_URL = clean(os.environ.get('SUPABASE_URL')); SB_KEY = clean(os.environ.get('SUPABASE_SERVICE_KEY'))
+BUCKET = clean(os.environ.get('SUPABASE_BUCKET')) or 'betrayer-assets'
+TG_TOKEN = clean(os.environ.get('TG_TOKEN')); TG_CHAT = clean(os.environ.get('TG_CHAT'))
+TG_API = (os.environ.get('TG_API') or 'https://api.telegram.org').rstrip('/')
+YT_URL = clean(os.environ.get('YT_URL')) or 'https://footymedianews.vercel.app/api/youtube/post-video'   # channel A
+YT_TOKEN = os.environ.get('YT_TOKEN', '').strip()
+YT_PRIVACY = (os.environ.get('YT_PRIVACY') or 'public').strip()
+HDR = {'Authorization': 'Bearer ' + SB_KEY, 'apikey': SB_KEY}
+W = os.path.join(HERE, 'work'); os.makedirs(W, exist_ok=True)
+RUN_LINK = ''
+if os.environ.get('GITHUB_RUN_ID'):
+    RUN_LINK = f"https://github.com/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+
+def tell(msg):
+    print('TG:', msg)
+    if not (TG_TOKEN and TG_CHAT):
+        return
+    try:
+        requests.post(f'{TG_API}/bot{TG_TOKEN}/sendMessage', json={'chat_id': TG_CHAT, 'text': msg[:3800]}, timeout=20)
+    except Exception as e:
+        print('telegram failed', e)
+
+
+def sb_get(path):
+    r = requests.get(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers=HDR, timeout=60)
+    return r
+
+
+def sb_json(path):
+    try:
+        r = sb_get(path)
+        return r.json() if r.status_code == 200 else None
+    except Exception:
+        return None
+
+
+def sb_put(path, data, ctype):
+    r = requests.post(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers={**HDR, 'Content-Type': ctype, 'x-upsert': 'true'}, data=data, timeout=900)
+    if r.status_code >= 300:
+        raise RuntimeError(f'Supabase upload failed {r.status_code}: {r.text[:200]}')
+
+
+def sb_delete(paths):
+    try:
+        requests.delete(f'{SB_URL}/storage/v1/object/{BUCKET}', headers={**HDR, 'Content-Type': 'application/json'}, json={'prefixes': paths}, timeout=60)
+    except Exception as e:
+        print('cleanup failed', e)
+
+
+def public_url(path):
+    pu = f'{SB_URL}/storage/v1/object/public/{BUCKET}/{path}'
+    try:
+        if requests.head(pu, timeout=30).status_code == 200:
+            return pu
+    except Exception:
+        pass
+    r = requests.post(f'{SB_URL}/storage/v1/object/sign/{BUCKET}/{path}', headers={**HDR, 'Content-Type': 'application/json'}, json={'expiresIn': 7200}, timeout=30)
+    r.raise_for_status()
+    s = r.json().get('signedURL') or r.json().get('signedUrl')
+    return SB_URL + '/storage/v1' + s if s.startswith('/object') else SB_URL + s
+
+
+# ------------------------------------------------------------------ Kaggle
+def kaggle_env():
+    e = dict(os.environ)
+    for k in ('KAGGLE_USERNAME', 'KAGGLE_KEY', 'KAGGLE_API_TOKEN'):
+        if not (e.get(k) or '').strip():
+            e.pop(k, None)
+    return e
+
+
+def push_to_kaggle(job):
+    user = os.environ['KAGGLE_USERNAME'].strip()
+    tpl = pathlib.Path(HERE, 'kaggle_acestep.py').read_text()
+    jb = base64.b64encode(json.dumps(job).encode()).decode()
+    code = tpl.replace('__JOBB64__', jb).replace('__SBURL__', SB_URL).replace('__SBKEY__', SB_KEY).replace('__BUCKET__', BUCKET)
+    d = pathlib.Path(W, 'kaggle_out'); d.mkdir(exist_ok=True)
+    (d / 'script.py').write_text(code)
+    slug = 'song-engine'
+    (d / 'kernel-metadata.json').write_text(json.dumps({
+        'id': f'{user}/{slug}', 'title': slug, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
+        'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true', 'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
+    r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d), '--accelerator', 'NvidiaTeslaT4'], capture_output=True, text=True, env=kaggle_env())
+    print(r.stdout, r.stderr)
+    if r.returncode != 0 and 'accelerator' in (r.stderr + r.stdout).lower():
+        r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d)], capture_output=True, text=True, env=kaggle_env())
+        print(r.stdout, r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError('Kaggle push failed: ' + (r.stderr or r.stdout)[-500:])
+    return f'{user}/{slug}'
+
+
+def kaggle_state(ref):
+    try:
+        r = subprocess.run(['kaggle', 'kernels', 'status', ref], capture_output=True, text=True, env=kaggle_env(), timeout=90)
+        return (r.stdout + r.stderr).strip()[-300:]
+    except Exception as e:
+        return 'status check failed: ' + str(e)[:100]
+
+
+def wait_for_audio(job_id, ref, max_min=80):
+    t0 = time.time(); last = ''; seen_running = False; bad = 0
+    while time.time() - t0 < max_min * 60:
+        st = sb_json(f'songs/{job_id}.status.json')
+        if st and st.get('time', 0) > t0 - 120:
+            if st.get('state') == 'done':
+                return st
+            if st.get('state') == 'failed':
+                raise RuntimeError('Kaggle could not make the song:\n' + str(st.get('error'))[-1800:])
+            note = st.get('note') or ''
+            if note != last:
+                print('kaggle:', note); last = note; seen_running = True
+        # the kernel itself crashed before it could write a status file?
+        ks = kaggle_state(ref).lower()
+        if ('error' in ks or 'cancel' in ks) and 'complete' not in ks:
+            bad += 1
+            if bad >= 3 and not (st and st.get('state') == 'done'):
+                raise RuntimeError('Kaggle stopped the song job: ' + ks[-200:] + ' (open the notebook "song-engine" on Kaggle to see why)')
+        else:
+            bad = 0
+        time.sleep(30)
+    raise RuntimeError(f'the song was not ready after {max_min} minutes' + (f' (last step: {last})' if last else ' (Kaggle never started the job, check GPU quota)'))
+
+
+# ------------------------------------------------------------------ Whisper
+_WM = {}
+
+
+def hear(path):
+    from faster_whisper import WhisperModel
+    if 'm' not in _WM:
+        _WM['m'] = WhisperModel('small', device='cpu', compute_type='int8', cpu_threads=4)
+    segs, _ = _WM['m'].transcribe(path, language='en', word_timestamps=True, vad_filter=False, condition_on_previous_text=False, beam_size=3)
+    words = []
+    for s in segs:
+        for w in (s.words or []):
+            words.append((w.word, float(w.start), float(w.end)))
+    return words
+
+
+def audio_seconds(p):
+    return float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', p]).decode().strip())
+
+
+# ------------------------------------------------------------------ pictures
+def get_picture(prompt, seed, dest):
+    url = 'https://image.pollinations.ai/prompt/' + urllib.parse.quote(prompt[:700]) + f'?width=1080&height=1920&seed={seed}&nologo=true&model=flux'
+    for i in range(3):
+        try:
+            r = requests.get(url, timeout=120)
+            if r.status_code == 200 and r.headers.get('content-type', '').startswith('image') and len(r.content) > 20000:
+                open(dest, 'wb').write(r.content)
+                return dest
+            print('picture status', r.status_code)
+        except Exception as e:
+            print('picture try', i + 1, str(e)[:100])
+        time.sleep(6 * (i + 1))
+    return None
+
+
+# ------------------------------------------------------------------ main
+def main(job_id):
+    job = sb_json(f'songs/{job_id}.json')
+    if not job:
+        raise RuntimeError(f'song job {job_id} not found in Supabase (songs/{job_id}.json)')
+    title = str(job.get('title') or 'Song')
+    mode = 'pictures' if str(job.get('mode')) == 'pictures' else 'lyrics'
+    lines = lv.flatten_lines(job)
+    if len(lines) < 4:
+        raise RuntimeError('the song has fewer than 4 lyric lines')
+    tell(f'🎵 Making "{title}" now ({job.get("minutes", 3)} min, {"pictures" if mode == "pictures" else "lyrics on screen"}). The singing is made on Kaggle first, this takes about 20 minutes.')
+    sb_put(f'songs/{job_id}.status.json', json.dumps({'job': job_id, 'state': 'queued', 'time': time.time()}).encode(), 'application/json')
+    ref = push_to_kaggle(job)
+    st = wait_for_audio(job_id, ref)
+    files = st.get('files') or []
+    cands = []
+    for k, name in enumerate(files, 1):
+        r = sb_get(name)
+        if r.status_code != 200 or len(r.content) < 20000:
+            continue
+        p = os.path.join(W, f'cand{k}.mp3'); open(p, 'wb').write(r.content); cands.append(p)
+    if not cands:
+        raise RuntimeError('the song files could not be downloaded from storage')
+    print('candidates', cands)
+    # pick the take where the words are easiest to hear (it matches the lyrics best)
+    best = None
+    for p in cands:
+        dur = audio_seconds(p)
+        heard = hear(p)
+        times, ratio = lv.align_lines(lines, heard, dur)
+        print(f'{os.path.basename(p)}: {dur:.1f}s, heard {len(heard)} words, lyric match {ratio:.0%}')
+        if best is None or ratio > best[0] + 0.03:
+            best = (ratio, p, dur, times)
+        if ratio >= 0.75:
+            break
+    ratio, audio, dur, times = best
+    note = f'lyric match {ratio:.0%}' + ('' if ratio >= 0.35 else ' (low: the highlight timing is estimated)')
+    pictures = {}
+    if mode == 'pictures':
+        look = str(job.get('picture_style') or 'cinematic, warm light, film look')
+        who = str(job.get('character_look') or '')
+        for si, sec in enumerate(job.get('sections') or []):
+            pr = f"{sec.get('scene') or title}, {who}, {look}, vertical, no text, no letters, no watermark".replace(', ,', ',')
+            pictures[si] = get_picture(pr, 1000 + si * 7, os.path.join(W, f'pic{si}.jpg'))
+        missing = sum(1 for v in pictures.values() if not v)
+        if missing:
+            note += f'; {missing} picture(s) could not be made, a colour background was used'
+    out = os.path.join(W, 'song.mp4')
+    info = lv.render_video(job, lines, times, audio, out, mode, pictures)
+    print(info)
+    stamp = int(time.time()); path = f'songs/{job_id}_{stamp}.mp4'
+    sb_put(path, open(out, 'rb').read(), 'video/mp4')
+    url = public_url(path)
+    yt_title = str(job.get('yt_title') or title)[:98]
+    desc = str(job.get('yt_description') or title).strip()
+    tags = ' '.join(job.get('hashtags') or ['#shorts', '#music'])
+    desc = (desc + '\n\n' + tags + '\n\nOriginal song, written and sung with AI.')[:4500]
+    r = requests.post(YT_URL, headers={'x-api-token': YT_TOKEN, 'Content-Type': 'application/json'},
+                      json={'video_url': url, 'title': yt_title, 'description': desc, 'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
+    ok = r.status_code < 300
+    try:
+        if os.path.getsize(out) < 49 * 1024 * 1024 and TG_TOKEN and TG_CHAT:
+            requests.post(f'{TG_API}/bot{TG_TOKEN}/sendVideo', data={'chat_id': TG_CHAT, 'caption': f'🎵 {title} ({info["seconds"]} s)'[:200], 'supports_streaming': 'true'},
+                          files={'video': open(out, 'rb')}, timeout=300)
+    except Exception as e:
+        print('telegram video failed', e)
+    if ok:
+        tell(f'✅ Channel A: "{title}" is on YouTube ({info["seconds"]} s, {mode}, {note}).\n{r.text[:200]}')
+        sb_delete([f'songs/{job_id}.json', f'songs/{job_id}.status.json', path] + files)
+    else:
+        tell(f'⚠️ The song video "{title}" was made but the YouTube upload failed ({r.status_code}): {r.text[:300]}\nVideo: {url}')
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1])
+    except SystemExit:
+        raise
+    except Exception as e:
+        tell('⚠️ Song job FAILED: ' + str(e)[:1500] + ('\n' + RUN_LINK if RUN_LINK else ''))
+        traceback.print_exc()
+        sys.exit(1)
