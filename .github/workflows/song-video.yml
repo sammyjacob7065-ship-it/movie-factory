@@ -1,0 +1,84 @@
+name: Song Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: 'Song job id (made by /newsong in n8n)'
+        required: true
+        type: string
+      tg_token:
+        description: 'Telegram bot token'
+        required: false
+        default: ''
+        type: string
+      tg_chat:
+        description: 'Telegram chat id'
+        required: false
+        default: ''
+        type: string
+      yt_token:
+        description: 'YouTube upload app token (channel A)'
+        required: false
+        default: ''
+        type: string
+      yt_url:
+        description: 'YouTube upload app address (channel A)'
+        required: false
+        default: 'https://footymedianews.vercel.app/api/youtube/post-video'
+        type: string
+      privacy:
+        description: 'public or unlisted'
+        required: false
+        default: 'public'
+        type: string
+
+concurrency:
+  group: song-video
+  cancel-in-progress: false
+
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      JOB: ${{ inputs.job }}
+      TG_TOKEN: ${{ inputs.tg_token }}
+      TG_CHAT: ${{ inputs.tg_chat }}
+      YT_TOKEN: ${{ inputs.yt_token }}
+      YT_URL: ${{ inputs.yt_url }}
+      YT_PRIVACY: ${{ inputs.privacy }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Hide secrets in logs
+        run: |
+          [ -n "$TG_TOKEN" ] && echo "::add-mask::$TG_TOKEN" || true
+          [ -n "$YT_TOKEN" ] && echo "::add-mask::$YT_TOKEN" || true
+      - name: Make sure ffmpeg is there
+        run: |
+          command -v ffmpeg >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y --no-install-recommends ffmpeg; }
+          ffmpeg -version | head -1
+      - name: Install Python packages
+        run: pip install --quiet kaggle requests numpy pillow faster-whisper
+      - name: Download fonts
+        run: |
+          mkdir -p scripts/song/fonts
+          G=https://raw.githubusercontent.com/google/fonts/main/ofl/lora
+          [ -s scripts/song/fonts/Lora-Variable.ttf ] || curl -fsSL --retry 3 -o scripts/song/fonts/Lora-Variable.ttf "$G/Lora%5Bwght%5D.ttf" || echo "font missing, fallback used"
+          [ -s scripts/song/fonts/Lora-Italic-Variable.ttf ] || curl -fsSL --retry 3 -o scripts/song/fonts/Lora-Italic-Variable.ttf "$G/Lora-Italic%5Bwght%5D.ttf" || echo "italic font missing, fallback used"
+      - name: Make the song and the video
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SUPABASE_BUCKET: ${{ secrets.SUPABASE_BUCKET }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python scripts/song/run_song_job.py "$JOB"
+      - name: Tell Telegram if the job crashed
+        if: failure()
+        run: |
+          [ -n "$TG_TOKEN" ] && curl -s "https://api.telegram.org/bot$TG_TOKEN/sendMessage" --data-urlencode "chat_id=$TG_CHAT" --data-urlencode "text=⚠️ The song job crashed. Open https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null || true
