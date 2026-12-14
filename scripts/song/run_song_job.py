@@ -239,6 +239,24 @@ def get_picture(prompt, seed, dest, ref_urls=None):
     return None
 
 
+def respell_map(job):
+    """{pidgin word: how an English singer says it}. The AI's list for this song first, then scripts/song/respell.json on top (the owner's list wins)."""
+    m = {}
+    try:
+        for k, v in (job.get('respell') or {}).items():
+            if str(k).strip() and str(v).strip():
+                m[str(k).strip().lower()] = str(v).strip()
+    except Exception:
+        pass
+    try:
+        for k, v in json.load(open(os.path.join(HERE, 'respell.json'), encoding='utf-8')).items():
+            if not str(k).startswith('_') and str(v).strip():
+                m[str(k).strip().lower()] = str(v).strip()
+    except Exception as e:
+        print('respell.json not used:', str(e)[:100])
+    return m
+
+
 # ------------------------------------------------------------------ main
 def main(job_id):
     job = sb_json(f'songs/{job_id}.json')
@@ -251,7 +269,10 @@ def main(job_id):
         raise RuntimeError('the song has fewer than 4 lyric lines')
     tell(f'🎵 Making "{title}" now ({job.get("minutes", 3)} min, {"pictures" if mode == "pictures" else "lyrics on screen"}). The singing is made on Kaggle first, this takes about 20 minutes.')
     sb_put(f'songs/{job_id}.status.json', json.dumps({'job': job_id, 'state': 'queued', 'time': time.time()}).encode(), 'application/json')
-    ref = push_to_kaggle(job)
+    jk = dict(job); jk['respell_map'] = respell_map(job)          # the singer gets sound-alike spellings; the screen keeps the real words
+    if jk['respell_map']:
+        print('respelling for the singer:', len(jk['respell_map']), 'words')
+    ref = push_to_kaggle(jk)
     st = wait_for_audio(job_id, ref)
     files = st.get('files') or []
     cands = []
