@@ -96,12 +96,17 @@ def lyrics_for_model(job):
     counts = {}
     parts = []
     line_total = 0
+    first_section = True
     for sec in job.get("sections") or []:
         nm = str(sec.get("name") or "verse").lower().strip()
         base = tag.get(nm, "verse")
         counts[base] = counts.get(base, 0) + 1
-        header = f"[{base} {counts[base]}]" if counts[base] > 1 else f"[{base}]"
-        lines = [say_it(str(x).strip(), JOB.get("respell_map") or {}) for x in (sec.get("lines") or []) if str(x).strip()]
+        if first_section:
+            header = f"[{base} - immediate vocal entry, no intro]"
+            first_section = False
+        else:
+            header = f"[{base} {counts[base]}]" if counts[base] > 1 else f"[{base}]"
+        lines = [say_it(str(x).strip(), JOB.get("respell_map") or {}) for x in sec.get("lines") or [] if str(x).strip()]
         if not lines:
             continue
         parts.append(header)
@@ -112,13 +117,12 @@ def lyrics_for_model(job):
 
 
 def target_seconds(job, line_total):
-    """Fit the song duration tightly to the number of lyric lines so ACE-Step doesn't insert long intro or middle beat breaks."""
+    """Tightly fit duration to line count (~3.6s per line + 2s) so ACE-Step has no room for a long intro or middle beat break."""
     requested = int(max(45, min(200, float(job.get("minutes") or 1.5) * 60)))
     if line_total <= 0:
         return requested
-    # ~4.3 seconds per lyric line + 5s total intro/outro buffer
-    ideal = int(round(line_total * 4.3 + 5))
-    return int(max(45, min(200, ideal)))
+    ideal = int(round(line_total * 3.6 + 2))
+    return int(max(42, min(200, ideal)))
 
 
 def api_paths():
@@ -133,15 +137,15 @@ def generate_audio():
     formatted_lyrics, line_total = lyrics_for_model(JOB)
     secs = target_seconds(JOB, line_total)
     raw_style = str(JOB.get("style_tags") or "uplifting pop, clear vocals").strip()
-    vocal_lock = "immediate vocal entry, continuous singing, vocal-driven, no instrumental solo, no long intro"
-    full_prompt = f"{vocal_lock}, {raw_style}" if vocal_lock not in raw_style.lower() else raw_style
+    vocal_lock = "acapella start, immediate vocal entry at 0:00, zero intro, continuous singing, vocal-driven, no instrumental solo"
+    full_prompt = f"{vocal_lock}, {raw_style}" if "zero intro" not in raw_style.lower() else raw_style
 
     body = {"prompt": full_prompt, "lyrics": formatted_lyrics, "audio_duration": secs,
             "vocal_language": "en", "thinking": False, "use_cot_caption": False, "use_cot_language": False,
             "inference_steps": 12, "batch_size": 2, "use_random_seed": True, "audio_format": "mp3"}
     if JOB.get("bpm"):
         body["bpm"] = int(JOB["bpm"])
-    status("running", note=f"model server ready, singing {secs} seconds for {line_total} lines (the first song also loads the model, about 10 minutes)")
+    status("running", note=f"model server ready, singing {secs} seconds for {line_total} lines (no long intro)")
     items = None
     for attempt in range(3):
         try:
