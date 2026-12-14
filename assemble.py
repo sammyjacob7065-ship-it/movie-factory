@@ -5080,6 +5080,75 @@ SFX_FILL_RULES = [                     # (words in the shot text, [file names th
 ]
 
 
+# ===================== v189: Freesound fallback (free, CC0 only) =====================
+FREESOUND_KEY = (os.environ.get("FREESOUND_API_KEY") or "").strip()
+FREESOUND_ON = True
+FREESOUND_API = os.environ.get("FREESOUND_API") or "https://freesound.org/apiv2"
+_FS_CACHE = {}                         # query -> local file path (or None), so one sound is looked up once per run
+_FS_BAD_TAGS = {"speech", "voice", "voices", "talking", "talk", "spoken", "singing", "song", "music", "vocal", "vocals", "narration",
+                "dialogue", "conversation", "words", "lyrics", "rap", "choir"}
+_FS_QUERY_FIX = {                      # a better search phrase for a few file names
+    "footsteps": "footsteps walking indoor", "plate_clink": "plate clink ceramic", "glass_clink": "glass clink",
+    "door_open": "door open", "paper_rustle": "paper rustle", "phone_ring": "phone ring", "keys_jingle": "keys jingle",
+    "bag_rustle": "bag rustle", "chair_scrape": "chair scrape", "car_engine": "car engine idle", "trolley_roll": "shopping trolley",
+    "group_laugh": "group laughing", "clapping": "clapping hands", "gasp": "gasp", "sob_soft": "sobbing", "cloth_rustle": "cloth rustle",
+    "supermarket_ambience": "supermarket ambience", "market_ambience": "market ambience", "restaurant_ambience": "restaurant ambience",
+    "hospital_ambience": "hospital ambience", "hall_ambience": "hall ambience", "office_ambience": "office ambience",
+    "street_ambience": "street ambience traffic", "rain_ambience": "rain", "night_ambience": "night crickets",
+    "birds_ambience": "birds morning", "generator_hum": "generator hum", "kitchen_ambience": "kitchen ambience",
+    "living_room_ambience": "indoor room ambience",
+}
+
+
+def freesound_get(name, kind):
+    """One CC0 sound from Freesound for this sound-file name, downloaded as a preview mp3 (kept for this run). None when it cannot be had.
+    CC0 means no credit line is needed. Anything with speech, voice or music tags is skipped, so it can never add words to a clip."""
+    if not (FREESOUND_ON and FREESOUND_KEY) or name in ("room_tone", "roomtone", "ambience", "indoor_ambience"):
+        return None
+    ck = name + "|" + kind
+    if ck in _FS_CACHE:
+        return _FS_CACHE[ck]
+    _FS_CACHE[ck] = None
+    try:
+        q = _FS_QUERY_FIX.get(name) or name.replace("_", " ")
+        dur = "[8 TO 120]" if kind == "ambience" else "[0.4 TO 8]"
+        r = requests.get(FREESOUND_API + "/search/text/", timeout=25, params={
+            "query": q, "filter": f'license:"Creative Commons 0" duration:{dur}', "fields": "id,name,duration,tags,previews,avg_rating,num_ratings",
+            "page_size": 20, "token": FREESOUND_KEY})
+        if r.status_code != 200:
+            print(f"freesound: search '{q}' gave {r.status_code} {r.text[:120]}")
+            return None
+        good = []
+        for it in (r.json().get("results") or []):
+            tags = {str(t).lower() for t in (it.get("tags") or [])}
+            nm = str(it.get("name") or "").lower()
+            if tags & _FS_BAD_TAGS or re.search(r"\b(?:voice|speech|talk\w*|sing\w*|song|music|vocal\w*|spoken)\b", nm):
+                continue
+            pv = it.get("previews") or {}
+            url = pv.get("preview-hq-mp3") or pv.get("preview-lq-mp3")
+            if url:
+                good.append((it, url))
+        if not good:
+            print(f"freesound: nothing clean for '{q}'")
+            return None
+        # the search order is by match; among the first few prefer the better rated one
+        top = good[:6]
+        top.sort(key=lambda x: -(float(x[0].get("avg_rating") or 0) * min(int(x[0].get("num_ratings") or 0), 5)))
+        it, url = top[0]
+        data = requests.get(url, timeout=60).content
+        if len(data) < 4000:
+            return None
+        out = os.path.join(tempfile.gettempdir(), f"freesound_{it['id']}.mp3")
+        open(out, "wb").write(data)
+        _FS_CACHE[ck] = out
+        print(f"freesound: '{q}' -> #{it['id']} {it.get('name')} ({float(it.get('duration') or 0):.1f}s, CC0)")
+        return out
+    except Exception as ex:
+        print("freesound failed:", str(ex)[:160])
+        return None
+
+
+
 def sfx_find(names):
     try:
         have = {}
@@ -5110,6 +5179,8 @@ def sfx_fill_plan(shot_text, spans):
             continue
         if re.search(rx, t):
             p = sfx_find(names)
+            if not p:
+                p = freesound_get(names[0], kind)       # v189: no file of yours fits: take a clean CC0 sound from Freesound
             if p and (p, kind) not in picks and len([1 for q in picks if q[1] == kind]) < (1 if kind == "ambience" else 1):
                 picks.append((p, kind)); seen_kind.add(kind)
     return picks
@@ -5153,7 +5224,7 @@ def gate_speech(clip_path, spans, out_path, shot_text=""):
                     fi = min(0.08, ln / 3)
                     fills.append(f"[{idx}:a]atrim=0:{ln:.3f},asetpts=PTS-STARTPTS,aformat=sample_rates=44100:channel_layouts=stereo,{chain},afade=t=in:st=0:d={fi:.2f},"
                                  f"afade=t=out:st={max(ln - fi, 0):.3f}:d={fi:.2f},adelay={int(a * 1000)}|{int(a * 1000)}[f{idx}]")
-                    notes.append(("room tone" if os.path.basename(p) == "roomtone_generated.wav" else os.path.basename(p)) + f" @{a:.1f}-{b2:.1f}s")
+                    notes.append(("room tone" if os.path.basename(p) == "roomtone_generated.wav" else ("freesound " + os.path.basename(p) if os.path.basename(p).startswith("freesound_") else os.path.basename(p))) + f" @{a:.1f}-{b2:.1f}s")
         if fills:
             labels = "".join(f"[f{i + 1}]" for i in range(len(fills)))
             fc = base + ";" + ";".join(fills) + f";[g]{labels}amix=inputs={len(fills) + 1}:normalize=0:duration=first[aout]"
