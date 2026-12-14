@@ -85,6 +85,33 @@ def kaggle_env():
     return e
 
 
+def kaggle_state(ref):
+    try:
+        r = subprocess.run(['kaggle', 'kernels', 'status', ref], capture_output=True, text=True, env=kaggle_env(), timeout=90)
+        out = (r.stdout + r.stderr).strip()
+        m = re.search(r'KernelWorkerStatus\.(\w+)', out)
+        if m:
+            return m.group(1).upper()
+        return 'UNKNOWN' if r.returncode == 0 else 'NONE'      # 404 = this notebook does not exist yet
+    except Exception as e:
+        return 'UNKNOWN'
+
+
+def pick_slug(job_id, user):
+    """three song notebooks take turns: if one is stuck, the next one is used"""
+    names = ['song-engine-a', 'song-engine-b', 'song-engine-c']
+    start = sum(ord(c) for c in job_id) % 3
+    order = names[start:] + names[:start]
+    states = {}
+    for n in order:
+        st = kaggle_state(f'{user}/{n}')
+        states[n] = st
+        if st not in ('RUNNING', 'QUEUED'):
+            return n, states
+    raise RuntimeError('all 3 Kaggle song notebooks are busy (' + ', '.join(f'{k}: {v}' for k, v in states.items()) + '). '
+                       'Open kaggle.com/code, open them one by one and stop the running session, then press Approve again.')
+
+
 def push_to_kaggle(job):
     user = os.environ['KAGGLE_USERNAME'].strip()
     tpl = pathlib.Path(HERE, 'kaggle_acestep.py').read_text()
@@ -92,7 +119,8 @@ def push_to_kaggle(job):
     code = tpl.replace('__JOBB64__', jb).replace('__SBURL__', SB_URL).replace('__SBKEY__', SB_KEY).replace('__BUCKET__', BUCKET)
     d = pathlib.Path(W, 'kaggle_out'); d.mkdir(exist_ok=True)
     (d / 'script.py').write_text(code)
-    slug = 'song-engine'
+    slug, states = pick_slug(job['id'], user)
+    print('kaggle notebooks:', states, '-> using', slug)
     (d / 'kernel-metadata.json').write_text(json.dumps({
         'id': f'{user}/{slug}', 'title': slug, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
         'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true', 'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
@@ -106,36 +134,39 @@ def push_to_kaggle(job):
     return f'{user}/{slug}'
 
 
-def kaggle_state(ref):
-    try:
-        r = subprocess.run(['kaggle', 'kernels', 'status', ref], capture_output=True, text=True, env=kaggle_env(), timeout=90)
-        return (r.stdout + r.stderr).strip()[-300:]
-    except Exception as e:
-        return 'status check failed: ' + str(e)[:100]
-
-
-def wait_for_audio(job_id, ref, max_min=80):
-    t0 = time.time(); last = ''; seen_running = False; bad = 0
+def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
+    """watch the status file the Kaggle notebook writes; also watch what Kaggle itself says, so a stuck job is explained, not just 'timed out'"""
+    t0 = time.time(); last = ''; got_status = False; bad = 0; told_wait = False; hist = []
     while time.time() - t0 < max_min * 60:
         st = sb_json(f'songs/{job_id}.status.json')
-        if st and st.get('time', 0) > t0 - 120:
+        if st and st.get('time', 0) > t0 - 120 and st.get('state') != 'queued':
+            got_status = True
             if st.get('state') == 'done':
                 return st
             if st.get('state') == 'failed':
                 raise RuntimeError('Kaggle could not make the song:\n' + str(st.get('error'))[-1800:])
             note = st.get('note') or ''
             if note != last:
-                print('kaggle:', note); last = note; seen_running = True
-        # the kernel itself crashed before it could write a status file?
-        ks = kaggle_state(ref).lower()
-        if ('error' in ks or 'cancel' in ks) and 'complete' not in ks:
+                print('kaggle:', note); last = note
+        ks = kaggle_state(ref)
+        if not hist or hist[-1] != ks:
+            hist.append(ks); print('kaggle says:', ks, f'({int((time.time() - t0) / 60)} min)')
+        if ks in ('ERROR', 'CANCEL_ACKNOWLEDGED', 'CANCEL_REQUESTED') and not got_status:
             bad += 1
-            if bad >= 3 and not (st and st.get('state') == 'done'):
-                raise RuntimeError('Kaggle stopped the song job: ' + ks[-200:] + ' (open the notebook "song-engine" on Kaggle to see why)')
+            if bad >= 3:
+                raise RuntimeError(f'Kaggle stopped the song notebook before it started working (state {ks}). Open https://www.kaggle.com/code/{ref} and read the log.')
         else:
             bad = 0
+        waited = (time.time() - t0) / 60
+        if not got_status and waited > 12 and not told_wait:
+            told_wait = True
+            tell(f'⏳ Kaggle has not started the song yet (it says {ks}). It may be waiting for a free GPU. I will keep waiting up to {start_wait_min} minutes.')
+        if not got_status and waited > start_wait_min:
+            raise RuntimeError(f'Kaggle never started the song notebook in {start_wait_min} minutes (Kaggle says {ks}; history: {" > ".join(hist)}). '
+                               f'Most likely: no free GPU, the weekly GPU time is used up, or an old notebook session is still running. '
+                               f'Open https://www.kaggle.com/code/{ref} to see it.')
         time.sleep(30)
-    raise RuntimeError(f'the song was not ready after {max_min} minutes' + (f' (last step: {last})' if last else ' (Kaggle never started the job, check GPU quota)'))
+    raise RuntimeError(f'the song was not ready after {max_min} minutes (last step: {last or "none"}; Kaggle says: {hist[-1] if hist else "?"}). Open https://www.kaggle.com/code/{ref}')
 
 
 # ------------------------------------------------------------------ Whisper
