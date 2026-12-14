@@ -1,7 +1,7 @@
 """Runs on a Kaggle GPU. Makes the whole song in ONE go with ACE-Step 1.5 (no 60 second limit, no stitched joins),
 uploads the finished mp3 file(s) to Supabase and writes a small status file the GitHub job is watching.
 The GitHub job fills in __JOBB64__ / __SBURL__ / __SBKEY__ / __BUCKET__ before it pushes this file to Kaggle."""
-import base64, json, os, shutil, signal, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 
 JOB = json.loads(base64.b64decode("__JOBB64__").decode("utf-8"))
 SB_URL = "__SBURL__"; SB_KEY = "__SBKEY__"; BUCKET = "__BUCKET__"
@@ -76,6 +76,20 @@ def server_log_tail(n=1800):
         return ""
 
 
+def say_it(line, rmap):
+    """what the singer is given to sing: Pidgin words are swapped for sound-alike English words (the words on the screen stay as written)"""
+    if not rmap:
+        return line
+    for w in sorted(rmap, key=len, reverse=True):
+        v = str(rmap[w] or "").strip()
+        if not w or not v:
+            continue
+        def sub(m, v=v):
+            return v[:1].upper() + v[1:] if m.group(0)[:1].isupper() else v
+        line = re.sub(r"(?<![A-Za-z'])" + re.escape(w) + r"(?![A-Za-z'])", sub, line, flags=re.I)
+    return line
+
+
 def lyrics_for_model(job):
     tag = {"verse": "verse", "chorus": "chorus", "hook": "chorus", "bridge": "bridge", "outro": "outro", "intro": "intro",
            "pre-chorus": "pre-chorus", "prechorus": "pre-chorus"}
@@ -83,7 +97,7 @@ def lyrics_for_model(job):
     for sec in job.get("sections") or []:
         nm = str(sec.get("name") or "verse").lower().strip()
         parts.append("[" + tag.get(nm, "verse") + "]")
-        parts += [str(x).strip() for x in sec.get("lines") or [] if str(x).strip()]
+        parts += [say_it(str(x).strip(), JOB.get("respell_map") or {}) for x in sec.get("lines") or [] if str(x).strip()]
         parts.append("")
     return "\n".join(parts).strip()
 
