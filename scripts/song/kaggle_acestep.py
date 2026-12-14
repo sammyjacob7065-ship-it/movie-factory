@@ -93,13 +93,32 @@ def say_it(line, rmap):
 def lyrics_for_model(job):
     tag = {"verse": "verse", "chorus": "chorus", "hook": "chorus", "bridge": "bridge", "outro": "outro", "intro": "intro",
            "pre-chorus": "pre-chorus", "prechorus": "pre-chorus"}
+    counts = {}
     parts = []
+    line_total = 0
     for sec in job.get("sections") or []:
         nm = str(sec.get("name") or "verse").lower().strip()
-        parts.append("[" + tag.get(nm, "verse") + "]")
-        parts += [say_it(str(x).strip(), JOB.get("respell_map") or {}) for x in sec.get("lines") or [] if str(x).strip()]
+        base = tag.get(nm, "verse")
+        counts[base] = counts.get(base, 0) + 1
+        header = f"[{base} {counts[base]}]" if counts[base] > 1 else f"[{base}]"
+        lines = [say_it(str(x).strip(), JOB.get("respell_map") or {}) for x in (sec.get("lines") or []) if str(x).strip()]
+        if not lines:
+            continue
+        parts.append(header)
+        parts += lines
         parts.append("")
-    return "\n".join(parts).strip()
+        line_total += len(lines)
+    return "\n".join(parts).strip(), line_total
+
+
+def target_seconds(job, line_total):
+    """Fit the song duration tightly to the number of lyric lines so ACE-Step doesn't insert long intro or middle beat breaks."""
+    requested = int(max(45, min(200, float(job.get("minutes") or 1.5) * 60)))
+    if line_total <= 0:
+        return requested
+    # ~4.3 seconds per lyric line + 5s total intro/outro buffer
+    ideal = int(round(line_total * 4.3 + 5))
+    return int(max(45, min(200, ideal)))
 
 
 def api_paths():
@@ -111,13 +130,18 @@ def api_paths():
 
 def generate_audio():
     """ACE-Step 1.5 REST api: POST /release_task -> POST /query_result (0 running, 1 done, 2 failed) -> GET /v1/audio?path=..."""
-    secs = int(max(60, min(200, float(JOB.get("minutes") or 3) * 60)))
-    body = {"prompt": str(JOB.get("style_tags") or "uplifting pop, clear vocals"), "lyrics": lyrics_for_model(JOB), "audio_duration": secs,
+    formatted_lyrics, line_total = lyrics_for_model(JOB)
+    secs = target_seconds(JOB, line_total)
+    raw_style = str(JOB.get("style_tags") or "uplifting pop, clear vocals").strip()
+    vocal_lock = "immediate vocal entry, continuous singing, vocal-driven, no instrumental solo, no long intro"
+    full_prompt = f"{vocal_lock}, {raw_style}" if vocal_lock not in raw_style.lower() else raw_style
+
+    body = {"prompt": full_prompt, "lyrics": formatted_lyrics, "audio_duration": secs,
             "vocal_language": "en", "thinking": False, "use_cot_caption": False, "use_cot_language": False,
-            "inference_steps": 8, "batch_size": 2, "use_random_seed": True, "audio_format": "mp3"}
+            "inference_steps": 12, "batch_size": 2, "use_random_seed": True, "audio_format": "mp3"}
     if JOB.get("bpm"):
         body["bpm"] = int(JOB["bpm"])
-    status("running", note=f"model server ready, singing {secs} seconds (the first song also loads the model, about 10 minutes)")
+    status("running", note=f"model server ready, singing {secs} seconds for {line_total} lines (the first song also loads the model, about 10 minutes)")
     items = None
     for attempt in range(3):
         try:
@@ -171,8 +195,7 @@ def generate_audio():
         files.append(name)
     if not files:
         raise RuntimeError("audio files were empty")
-    return files
-
+    return files, secs
 
 
 try:
@@ -225,11 +248,12 @@ try:
         raise RuntimeError("the ACE-Step server did not start in 40 minutes. Log end:\n" + server_log_tail())
 
     files = None
+    final_secs = 90
     last_err = None
     for dtype in (["bfloat16", "float32"] if patched else ["float16"]):
         try:
             start_server(dtype)
-            files = generate_audio()
+            files, final_secs = generate_audio()
             break
         except Exception as ex:
             last_err = ex
@@ -237,7 +261,7 @@ try:
             status("running", note=f"{dtype} failed, trying the next number format")
     if files is None:
         raise last_err or RuntimeError("no song was made")
-    status("done", files=files, seconds=int(max(60, min(200, float(JOB.get("minutes") or 3) * 60))))
+    status("done", files=files, seconds=final_secs)
     stop_server()
     sys.stdout.flush()
     os._exit(0)
