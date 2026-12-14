@@ -17,7 +17,7 @@ SB_URL = clean(os.environ.get('SUPABASE_URL')); SB_KEY = clean(os.environ.get('S
 BUCKET = clean(os.environ.get('SUPABASE_BUCKET')) or 'betrayer-assets'
 TG_TOKEN = clean(os.environ.get('TG_TOKEN')); TG_CHAT = clean(os.environ.get('TG_CHAT'))
 TG_API = (os.environ.get('TG_API') or 'https://api.telegram.org').rstrip('/')
-YT_URL = clean(os.environ.get('YT_URL')) or 'https://footymedianews.vercel.app/api/youtube/post-video'   # channel A
+YT_URL = clean(os.environ.get('YT_URL')) or 'https://footymedianews.vercel.app/api/youtube/post-video'
 YT_TOKEN = os.environ.get('YT_TOKEN', '').strip()
 YT_PRIVACY = (os.environ.get('YT_PRIVACY') or 'public').strip()
 HDR = {'Authorization': 'Bearer ' + SB_KEY, 'apikey': SB_KEY}
@@ -25,7 +25,6 @@ W = os.path.join(HERE, 'work'); os.makedirs(W, exist_ok=True)
 RUN_LINK = ''
 if os.environ.get('GITHUB_RUN_ID'):
     RUN_LINK = f"https://github.com/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-
 
 def tell(msg):
     print('TG:', msg)
@@ -36,11 +35,9 @@ def tell(msg):
     except Exception as e:
         print('telegram failed', e)
 
-
 def sb_get(path):
     r = requests.get(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers=HDR, timeout=60)
     return r
-
 
 def sb_json(path):
     try:
@@ -49,19 +46,16 @@ def sb_json(path):
     except Exception:
         return None
 
-
 def sb_put(path, data, ctype):
     r = requests.post(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers={**HDR, 'Content-Type': ctype, 'x-upsert': 'true'}, data=data, timeout=900)
     if r.status_code >= 300:
         raise RuntimeError(f'Supabase upload failed {r.status_code}: {r.text[:200]}')
-
 
 def sb_delete(paths):
     try:
         requests.delete(f'{SB_URL}/storage/v1/object/{BUCKET}', headers={**HDR, 'Content-Type': 'application/json'}, json={'prefixes': paths}, timeout=60)
     except Exception as e:
         print('cleanup failed', e)
-
 
 def public_url(path):
     pu = f'{SB_URL}/storage/v1/object/public/{BUCKET}/{path}'
@@ -75,7 +69,6 @@ def public_url(path):
     s = r.json().get('signedURL') or r.json().get('signedUrl')
     return SB_URL + '/storage/v1' + s if s.startswith('/object') else SB_URL + s
 
-
 # ------------------------------------------------------------------ Kaggle
 def kaggle_env():
     e = dict(os.environ)
@@ -83,7 +76,6 @@ def kaggle_env():
         if not (e.get(k) or '').strip():
             e.pop(k, None)
     return e
-
 
 def kaggle_state(ref):
     try:
@@ -93,38 +85,77 @@ def kaggle_state(ref):
         if m:
             return m.group(1).upper()
         return 'UNKNOWN' if r.returncode == 0 else 'NONE'
-    except Exception as e:
+    except Exception:
         return 'UNKNOWN'
 
+def kaggle_cancel(ref):
+    """Best-effort cancel if a previous or queued Kaggle run is stuck."""
+    try:
+        subprocess.run(['kaggle', 'kernels', 'cancel', ref], capture_output=True, text=True, env=kaggle_env(), timeout=45)
+    except Exception:
+        pass
 
-def pick_slug(job_id, user):
-    """locked strictly to song-engine-b"""
-    slug = 'song-engine-b'
-    st = kaggle_state(f'{user}/{slug}')
-    if st in ('RUNNING', 'QUEUED'):
-        raise RuntimeError(f'Kaggle notebook {slug} is currently busy ({st}). '
-                           f'Open https://www.kaggle.com/code/{user}/{slug} and stop the running session, then press Approve again.')
-    return slug, {slug: st}
+def push_with_accelerator(d, accel=None):
+    cmd = ['kaggle', 'kernels', 'push', '-p', str(d)]
+    if accel:
+        cmd += ['--accelerator', accel]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=kaggle_env())
+    print(r.stdout, r.stderr)
+    if r.returncode != 0 and accel and 'accelerator' in (r.stderr + r.stdout).lower():
+        r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d)], capture_output=True, text=True, env=kaggle_env())
+        print(r.stdout, r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError('Kaggle push failed: ' + (r.stderr or r.stdout)[-500:])
 
-
-def push_to_kaggle(job):
+def push_and_boot_kaggle(job, queue_switch_min=3.5):
+    """Locked to song-engine-b. Clears any stuck session, tries P100 first for 3.5 min, then auto-fails over to T4 if queued."""
     user = os.environ['KAGGLE_USERNAME'].strip()
+    slug = 'song-engine-b'
+    ref = f'{user}/{slug}'
+
+    st = kaggle_state(ref)
+    if st in ('RUNNING', 'QUEUED'):
+        print(f'Previous {ref} is {st}; cancelling it automatically so this job can start...')
+        kaggle_cancel(ref)
+        time.sleep(8)
+
     tpl = pathlib.Path(HERE, 'kaggle_acestep.py').read_text()
     jb = base64.b64encode(json.dumps(job).encode()).decode()
     code = tpl.replace('__JOBB64__', jb).replace('__SBURL__', SB_URL).replace('__SBKEY__', SB_KEY).replace('__BUCKET__', BUCKET)
     d = pathlib.Path(W, 'kaggle_out'); d.mkdir(exist_ok=True)
     (d / 'script.py').write_text(code)
-    slug, states = pick_slug(job['id'], user)
-    print('kaggle notebooks:', states, '-> using', slug)
     (d / 'kernel-metadata.json').write_text(json.dumps({
-        'id': f'{user}/{slug}', 'title': slug, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
-        'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true', 'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
-    r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d)], capture_output=True, text=True, env=kaggle_env())
-    print(r.stdout, r.stderr)
-    if r.returncode != 0:
-        raise RuntimeError('Kaggle push failed: ' + (r.stderr or r.stdout)[-500:])
-    return f'{user}/{slug}'
+        'id': ref, 'title': slug, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
+        'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true',
+        'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
 
+    accelerators = ['NvidiaTeslaP100', 'NvidiaTeslaT4', None]
+    for idx, accel in enumerate(accelerators):
+        label = accel or 'default GPU'
+        print(f'Pushing {ref} with {label}...')
+        t_push = time.time()
+        push_with_accelerator(d, accel)
+
+        # Wait up to queue_switch_min minutes for Kaggle to transition out of QUEUED into RUNNING
+        if idx < len(accelerators) - 1:
+            booted = False
+            while time.time() - t_push < queue_switch_min * 60:
+                time.sleep(20)
+                ks = kaggle_state(ref)
+                print(f'[{label}] kaggle says: {ks} ({int(time.time() - t_push)}s)')
+                st_file = sb_json(f'songs/{job["id"]}.status.json')
+                if ks == 'RUNNING' or (st_file and st_file.get('time', 0) > t_push - 30 and st_file.get('state') != 'queued'):
+                    booted = True
+                    break
+                if ks in ('ERROR', 'CANCEL_ACKNOWLEDGED'):
+                    break
+            if booted:
+                print(f'Kaggle booted on {label}!')
+                return ref
+            print(f'{label} still queued after {queue_switch_min} min -> switching to next GPU type...')
+            kaggle_cancel(ref)
+            time.sleep(6)
+    return ref
 
 def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
     """watch the status file the Kaggle notebook writes; also watch what Kaggle itself says, so a stuck job is explained, not just 'timed out'"""
@@ -160,10 +191,8 @@ def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
         time.sleep(30)
     raise RuntimeError(f'the song was not ready after {max_min} minutes (last step: {last or "none"}; Kaggle says: {hist[-1] if hist else "?"}). Open https://www.kaggle.com/code/{ref}')
 
-
 # ------------------------------------------------------------------ Whisper
 _WM = {}
-
 
 def hear(path):
     from faster_whisper import WhisperModel
@@ -176,16 +205,13 @@ def hear(path):
             words.append((w.word, float(w.start), float(w.end)))
     return words
 
-
 def audio_seconds(p):
     return float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', p]).decode().strip())
-
 
 # ------------------------------------------------------------------ pictures
 AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
 AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
 _AG = {'n': 0}
-
 
 def agnes_picture(prompt, dest, ref_urls=None):
     """Agnes Image (the same free picture model the film factory uses): 9:16, keys are tried one after the other.
@@ -220,7 +246,6 @@ def agnes_picture(prompt, dest, ref_urls=None):
         time.sleep(8)
     return None
 
-
 def get_picture(prompt, seed, dest, ref_urls=None):
     p = agnes_picture(prompt, dest, ref_urls)
     if p:
@@ -238,25 +263,6 @@ def get_picture(prompt, seed, dest, ref_urls=None):
         time.sleep(6 * (i + 1))
     return None
 
-
-def respell_map(job):
-    """{pidgin word: how an English singer says it}. The AI's list for this song first, then scripts/song/respell.json on top (the owner's list wins)."""
-    m = {}
-    try:
-        for k, v in (job.get('respell') or {}).items():
-            if str(k).strip() and str(v).strip():
-                m[str(k).strip().lower()] = str(v).strip()
-    except Exception:
-        pass
-    try:
-        for k, v in json.load(open(os.path.join(HERE, 'respell.json'), encoding='utf-8')).items():
-            if not str(k).startswith('_') and str(v).strip():
-                m[str(k).strip().lower()] = str(v).strip()
-    except Exception as e:
-        print('respell.json not used:', str(e)[:100])
-    return m
-
-
 # ------------------------------------------------------------------ main
 def main(job_id):
     job = sb_json(f'songs/{job_id}.json')
@@ -269,10 +275,7 @@ def main(job_id):
         raise RuntimeError('the song has fewer than 4 lyric lines')
     tell(f'🎵 Making "{title}" now ({job.get("minutes", 3)} min, {"pictures" if mode == "pictures" else "lyrics on screen"}). The singing is made on Kaggle first, this takes about 20 minutes.')
     sb_put(f'songs/{job_id}.status.json', json.dumps({'job': job_id, 'state': 'queued', 'time': time.time()}).encode(), 'application/json')
-    jk = dict(job); jk['respell_map'] = respell_map(job)          # the singer gets sound-alike spellings; the screen keeps the real words
-    if jk['respell_map']:
-        print('respelling for the singer:', len(jk['respell_map']), 'words')
-    ref = push_to_kaggle(jk)
+    ref = push_and_boot_kaggle(job)
     st = wait_for_audio(job_id, ref)
     files = st.get('files') or []
     cands = []
@@ -284,7 +287,6 @@ def main(job_id):
     if not cands:
         raise RuntimeError('the song files could not be downloaded from storage')
     print('candidates', cands)
-    # pick the take where the words are easiest to hear (it matches the lyrics best)
     best = None
     for p in cands:
         dur = audio_seconds(p)
@@ -293,8 +295,6 @@ def main(job_id):
         print(f'{os.path.basename(p)}: {dur:.1f}s, heard {len(heard)} words, lyric match {ratio:.0%}')
         if best is None or ratio > best[0] + 0.03:
             best = (ratio, p, dur, times)
-        if ratio >= 0.75:
-            break
     ratio, audio, dur, times = best
     note = f'lyric match {ratio:.0%}' + ('' if ratio >= 0.35 else ' (low: the highlight timing is estimated)')
     pictures = {}
@@ -306,7 +306,7 @@ def main(job_id):
         for si, sec in enumerate(job.get('sections') or []):
             pr = f"{sec.get('scene') or title}, {who}, {look}, vertical, no text, no letters, no watermark".replace(', ,', ',')
             pictures[si] = get_picture(pr, 1000 + si * 7, os.path.join(W, f'pic{si}.jpg'), refs)
-            if refs is None and who and pictures[si] and AGNES_KEYS:     # the first picture becomes the face/outfit reference for the rest
+            if refs is None and who and pictures[si] and AGNES_KEYS:
                 try:
                     rp = f'songs/{job_id}_ref.jpg'
                     sb_put(rp, open(pictures[si], 'rb').read(), 'image/jpeg')
@@ -341,7 +341,6 @@ def main(job_id):
     else:
         tell(f'⚠️ The song video "{title}" was made but the YouTube upload failed ({r.status_code}): {r.text[:300]}\nVideo: {url}')
         sys.exit(1)
-
 
 if __name__ == '__main__':
     try:
