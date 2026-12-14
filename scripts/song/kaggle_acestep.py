@@ -140,6 +140,8 @@ def generate_audio():
                 body["batch_size"] = 1          # less memory on the second try
             if attempt == 2 or "has no /release_task" in str(ex):
                 raise
+            if "generation failed" in str(ex) and "memory" not in str(ex).lower():
+                raise                            # a bad-number (NaN) failure repeats the same way: let the caller switch number format
             time.sleep(10)
     urls = [x.get("file") for x in items if isinstance(x, dict) and x.get("file")]
     if not urls:
@@ -173,27 +175,54 @@ try:
     status("running", note="installing ACE-Step (about 5 minutes)")
     sh("uv sync", cwd=REPO, tail=3500)
 
-    env = {"ACESTEP_API_HOST": "127.0.0.1", "ACESTEP_API_PORT": "8001", "ACESTEP_CONFIG_PATH": "acestep-v15-turbo",
-           "ACESTEP_LM_MODEL_PATH": "acestep-5Hz-lm-0.6B", "ACESTEP_LM_BACKEND": "pt", "ACESTEP_USE_FLASH_ATTENTION": "false",
-           "ACESTEP_QUEUE_WORKERS": "1", "HF_HUB_ENABLE_HF_TRANSFER": "0"}
-    e = dict(os.environ); e.update(env)
-    srv = subprocess.Popen("uv run acestep-api", shell=True, cwd=REPO, env=e, stdout=open(SLOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
-    status("running", note="starting the music model (first start downloads it, about 10 minutes)")
-    up = False
-    t0 = time.time()
-    while time.time() - t0 < 40 * 60:
-        if srv.poll() is not None:
-            raise RuntimeError("the ACE-Step server stopped while starting. Log end:\n" + server_log_tail())
-        try:
-            http("GET", API + "/health", timeout=5)
-            up = True
-            break
-        except Exception:
-            time.sleep(10)
-    if not up:
+    # The Kaggle T4 is an older GPU. ACE-Step makes it use float16, and float16 overflows in this model (NaN latents).
+    # So we let the code read the number format from SONG_DTYPE and try bfloat16 first, then float32.
+    patched = False
+    try:
+        p = REPO + "/acestep/core/generation/handler/init_service_orchestrator.py"
+        src = open(p).read()
+        old = '                    self.dtype = torch.float16\n                    logger.info(\n                        "[initialize_service] Pre-Ampere CUDA detected: "'
+        if old in src and "import os" in src:
+            open(p, "w").write(src.replace(old, old.replace("torch.float16", 'getattr(torch, os.environ.get("SONG_DTYPE", "float16"))'), 1))
+            patched = True
+    except Exception as ex:
+        log_tail.append("dtype patch error: " + str(ex)[:120])
+    status("running", note="number format patch " + ("applied" if patched else "NOT applied (source changed)"))
+
+    def start_server(dtype):
+        global srv
+        stop_server()
+        time.sleep(3)
+        env = {"ACESTEP_API_HOST": "127.0.0.1", "ACESTEP_API_PORT": "8001", "ACESTEP_CONFIG_PATH": "acestep-v15-turbo",
+               "ACESTEP_INIT_LLM": "false", "ACESTEP_USE_FLASH_ATTENTION": "false", "ACESTEP_QUEUE_WORKERS": "1",
+               "HF_HUB_ENABLE_HF_TRANSFER": "0", "SONG_DTYPE": dtype}
+        e = dict(os.environ); e.update(env)
+        srv = subprocess.Popen("uv run acestep-api", shell=True, cwd=REPO, env=e, stdout=open(SLOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        status("running", note=f"starting the music model, number format {dtype} (first start downloads it, about 10 minutes)")
+        t0 = time.time()
+        while time.time() - t0 < 40 * 60:
+            if srv.poll() is not None:
+                raise RuntimeError("the ACE-Step server stopped while starting. Log end:\n" + server_log_tail())
+            try:
+                http("GET", API + "/health", timeout=5)
+                return
+            except Exception:
+                time.sleep(10)
         raise RuntimeError("the ACE-Step server did not start in 40 minutes. Log end:\n" + server_log_tail())
 
-    files = generate_audio()
+    files = None
+    last_err = None
+    for dtype in (["bfloat16", "float32"] if patched else ["float16"]):
+        try:
+            start_server(dtype)
+            files = generate_audio()
+            break
+        except Exception as ex:
+            last_err = ex
+            log_tail.append(f"{dtype} failed: {str(ex)[:160]}")
+            status("running", note=f"{dtype} failed, trying the next number format")
+    if files is None:
+        raise last_err or RuntimeError("no song was made")
     status("done", files=files, seconds=int(max(60, min(200, float(JOB.get("minutes") or 3) * 60))))
     stop_server()
     sys.stdout.flush()
