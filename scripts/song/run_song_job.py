@@ -92,24 +92,19 @@ def kaggle_state(ref):
         m = re.search(r'KernelWorkerStatus\.(\w+)', out)
         if m:
             return m.group(1).upper()
-        return 'UNKNOWN' if r.returncode == 0 else 'NONE'      # 404 = this notebook does not exist yet
+        return 'UNKNOWN' if r.returncode == 0 else 'NONE'
     except Exception as e:
         return 'UNKNOWN'
 
 
 def pick_slug(job_id, user):
-    """three song notebooks take turns: if one is stuck, the next one is used"""
-    names = ['song-engine-a', 'song-engine-b', 'song-engine-c']
-    start = sum(ord(c) for c in job_id) % 3
-    order = names[start:] + names[:start]
-    states = {}
-    for n in order:
-        st = kaggle_state(f'{user}/{n}')
-        states[n] = st
-        if st not in ('RUNNING', 'QUEUED'):
-            return n, states
-    raise RuntimeError('all 3 Kaggle song notebooks are busy (' + ', '.join(f'{k}: {v}' for k, v in states.items()) + '). '
-                       'Open kaggle.com/code, open them one by one and stop the running session, then press Approve again.')
+    """locked strictly to song-engine-b"""
+    slug = 'song-engine-b'
+    st = kaggle_state(f'{user}/{slug}')
+    if st in ('RUNNING', 'QUEUED'):
+        raise RuntimeError(f'Kaggle notebook {slug} is currently busy ({st}). '
+                           f'Open https://www.kaggle.com/code/{user}/{slug} and stop the running session, then press Approve again.')
+    return slug, {slug: st}
 
 
 def push_to_kaggle(job):
@@ -124,11 +119,8 @@ def push_to_kaggle(job):
     (d / 'kernel-metadata.json').write_text(json.dumps({
         'id': f'{user}/{slug}', 'title': slug, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
         'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true', 'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
-    r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d), '--accelerator', 'NvidiaTeslaT4'], capture_output=True, text=True, env=kaggle_env())
+    r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d)], capture_output=True, text=True, env=kaggle_env())
     print(r.stdout, r.stderr)
-    if r.returncode != 0 and 'accelerator' in (r.stderr + r.stdout).lower():
-        r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d)], capture_output=True, text=True, env=kaggle_env())
-        print(r.stdout, r.stderr)
     if r.returncode != 0:
         raise RuntimeError('Kaggle push failed: ' + (r.stderr or r.stdout)[-500:])
     return f'{user}/{slug}'
