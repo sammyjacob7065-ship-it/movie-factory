@@ -1,7 +1,7 @@
 """Runs on a Kaggle GPU. Makes the whole song in ONE go with ACE-Step 1.5 (no 60 second limit, no stitched joins),
 uploads the finished mp3 file(s) to Supabase and writes a small status file the GitHub job is watching.
 The GitHub job fills in __JOBB64__ / __SBURL__ / __SBKEY__ / __BUCKET__ before it pushes this file to Kaggle."""
-import base64, json, os, shutil, subprocess, sys, time, traceback, urllib.parse, urllib.request
+import base64, json, os, shutil, signal, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 
 JOB = json.loads(base64.b64decode("__JOBB64__").decode("utf-8"))
 SB_URL = "__SBURL__"; SB_KEY = "__SBKEY__"; BUCKET = "__BUCKET__"
@@ -10,6 +10,28 @@ REPO = W + "/ACE-Step-1.5"
 API = "http://127.0.0.1:8001"
 SLOG = W + "/api.log"
 log_tail = []
+srv = None
+
+
+def stop_server():
+    """kill the music server and everything it started, so this Kaggle run really ends and gives the GPU back"""
+    try:
+        if srv is not None:
+            os.killpg(os.getpgid(srv.pid), signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def _watchdog():
+    time.sleep(75 * 60)                      # a song never needs more than this; never hold the GPU for hours
+    try:
+        status("failed", error="the song job took longer than 75 minutes and was stopped by its own timer")
+    finally:
+        stop_server()
+        os._exit(2)
+
+
+threading.Thread(target=_watchdog, daemon=True).start()
 
 
 def put(path, data, ctype):
@@ -155,7 +177,7 @@ try:
            "ACESTEP_LM_MODEL_PATH": "acestep-5Hz-lm-0.6B", "ACESTEP_LM_BACKEND": "pt", "ACESTEP_USE_FLASH_ATTENTION": "false",
            "ACESTEP_QUEUE_WORKERS": "1", "HF_HUB_ENABLE_HF_TRANSFER": "0"}
     e = dict(os.environ); e.update(env)
-    srv = subprocess.Popen("uv run acestep-api", shell=True, cwd=REPO, env=e, stdout=open(SLOG, "w"), stderr=subprocess.STDOUT)
+    srv = subprocess.Popen("uv run acestep-api", shell=True, cwd=REPO, env=e, stdout=open(SLOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
     status("running", note="starting the music model (first start downloads it, about 10 minutes)")
     up = False
     t0 = time.time()
@@ -173,12 +195,13 @@ try:
 
     files = generate_audio()
     status("done", files=files, seconds=int(max(60, min(200, float(JOB.get("minutes") or 3) * 60))))
-    try:
-        srv.terminate()
-    except Exception:
-        pass
+    stop_server()
+    sys.stdout.flush()
+    os._exit(0)
 except Exception as e:
     err = (str(e) + "\n--- server log ---\n" + server_log_tail(900) + "\n--- steps ---\n" + "\n".join(log_tail)[-700:])[-2400:]
     status("failed", error=err)
     traceback.print_exc()
-    sys.exit(1)
+    stop_server()
+    sys.stdout.flush()
+    os._exit(1)
