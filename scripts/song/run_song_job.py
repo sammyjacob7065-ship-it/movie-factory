@@ -17,7 +17,7 @@ SB_URL = clean(os.environ.get('SUPABASE_URL')); SB_KEY = clean(os.environ.get('S
 BUCKET = clean(os.environ.get('SUPABASE_BUCKET')) or 'betrayer-assets'
 TG_TOKEN = clean(os.environ.get('TG_TOKEN')); TG_CHAT = clean(os.environ.get('TG_CHAT'))
 TG_API = (os.environ.get('TG_API') or 'https://api.telegram.org').rstrip('/')
-YT_URL = clean(os.environ.get('YT_URL')) or 'https://footymedianews.vercel.app/api/youtube/post-video'
+YT_URL = clean(os.environ.get('YT_URL')) or 'https://footymedianews.vercel.app/api/youtube/post-video'   # channel A
 YT_TOKEN = os.environ.get('YT_TOKEN', '').strip()
 YT_PRIVACY = (os.environ.get('YT_PRIVACY') or 'public').strip()
 HDR = {'Authorization': 'Bearer ' + SB_KEY, 'apikey': SB_KEY}
@@ -25,6 +25,7 @@ W = os.path.join(HERE, 'work'); os.makedirs(W, exist_ok=True)
 RUN_LINK = ''
 if os.environ.get('GITHUB_RUN_ID'):
     RUN_LINK = f"https://github.com/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
 
 def tell(msg):
     print('TG:', msg)
@@ -35,9 +36,11 @@ def tell(msg):
     except Exception as e:
         print('telegram failed', e)
 
+
 def sb_get(path):
     r = requests.get(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers=HDR, timeout=60)
     return r
+
 
 def sb_json(path):
     try:
@@ -46,16 +49,19 @@ def sb_json(path):
     except Exception:
         return None
 
+
 def sb_put(path, data, ctype):
     r = requests.post(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers={**HDR, 'Content-Type': ctype, 'x-upsert': 'true'}, data=data, timeout=900)
     if r.status_code >= 300:
         raise RuntimeError(f'Supabase upload failed {r.status_code}: {r.text[:200]}')
+
 
 def sb_delete(paths):
     try:
         requests.delete(f'{SB_URL}/storage/v1/object/{BUCKET}', headers={**HDR, 'Content-Type': 'application/json'}, json={'prefixes': paths}, timeout=60)
     except Exception as e:
         print('cleanup failed', e)
+
 
 def public_url(path):
     pu = f'{SB_URL}/storage/v1/object/public/{BUCKET}/{path}'
@@ -69,6 +75,7 @@ def public_url(path):
     s = r.json().get('signedURL') or r.json().get('signedUrl')
     return SB_URL + '/storage/v1' + s if s.startswith('/object') else SB_URL + s
 
+
 # ------------------------------------------------------------------ Kaggle
 def kaggle_env():
     e = dict(os.environ)
@@ -76,6 +83,7 @@ def kaggle_env():
         if not (e.get(k) or '').strip():
             e.pop(k, None)
     return e
+
 
 def kaggle_state(ref):
     try:
@@ -85,8 +93,9 @@ def kaggle_state(ref):
         if m:
             return m.group(1).upper()
         return 'UNKNOWN' if r.returncode == 0 else 'NONE'
-    except Exception:
+    except Exception as e:
         return 'UNKNOWN'
+
 
 def kaggle_cancel(ref):
     """Best-effort cancel if a previous or queued Kaggle run is stuck."""
@@ -191,27 +200,44 @@ def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
         time.sleep(30)
     raise RuntimeError(f'the song was not ready after {max_min} minutes (last step: {last or "none"}; Kaggle says: {hist[-1] if hist else "?"}). Open https://www.kaggle.com/code/{ref}')
 
+
 # ------------------------------------------------------------------ Whisper
 _WM = {}
 
-def hear(path):
+
+def hear(path, prompt='', model=None):
+    """Whisper listens to the song. It is told the lyrics as a hint (so rare words like Pidgin are heard right) and uses a bigger model than before."""
     from faster_whisper import WhisperModel
-    if 'm' not in _WM:
-        _WM['m'] = WhisperModel('small', device='cpu', compute_type='int8', cpu_threads=4)
-    segs, _ = _WM['m'].transcribe(path, language='en', word_timestamps=True, vad_filter=False, condition_on_previous_text=False, beam_size=3)
+    name = model or os.environ.get('SONG_WHISPER') or 'medium'
+    if name not in _WM:
+        _WM[name] = WhisperModel(name, device='cpu', compute_type='int8', cpu_threads=4)
+    segs, _ = _WM[name].transcribe(path, language='en', word_timestamps=True, vad_filter=False, condition_on_previous_text=False, beam_size=5,
+                                   initial_prompt=(prompt or None), temperature=[0.0, 0.2, 0.4])
     words = []
     for s in segs:
         for w in (s.words or []):
             words.append((w.word, float(w.start), float(w.end)))
     return words
 
+
+def lyric_hint(job, lines, rmap=None):
+    """a short text for Whisper: Pidgin / unusual words first, then the lyrics (Whisper reads about 200 words of it)"""
+    words = []
+    for k in (rmap or {}):
+        words.append(k)
+    txt = ' '.join(words) + '. ' + ' '.join(ln['text'] for ln in lines)
+    return txt[:900]
+
+
 def audio_seconds(p):
     return float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', p]).decode().strip())
+
 
 # ------------------------------------------------------------------ pictures
 AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
 AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
 _AG = {'n': 0}
+
 
 def agnes_picture(prompt, dest, ref_urls=None):
     """Agnes Image (the same free picture model the film factory uses): 9:16, keys are tried one after the other.
@@ -246,6 +272,7 @@ def agnes_picture(prompt, dest, ref_urls=None):
         time.sleep(8)
     return None
 
+
 def get_picture(prompt, seed, dest, ref_urls=None):
     p = agnes_picture(prompt, dest, ref_urls)
     if p:
@@ -263,7 +290,131 @@ def get_picture(prompt, seed, dest, ref_urls=None):
         time.sleep(6 * (i + 1))
     return None
 
+
+def respell_map(job):
+    """{pidgin word: how an English singer says it}. The AI's list for this song first, then scripts/song/respell.json on top (the owner's list wins)."""
+    m = {}
+    try:
+        for k, v in (job.get('respell') or {}).items():
+            if str(k).strip() and str(v).strip():
+                m[str(k).strip().lower()] = str(v).strip()
+    except Exception:
+        pass
+    try:
+        for k, v in json.load(open(os.path.join(HERE, 'respell.json'), encoding='utf-8')).items():
+            if not str(k).startswith('_') and str(v).strip():
+                m[str(k).strip().lower()] = str(v).strip()
+    except Exception as e:
+        print('respell.json not used:', str(e)[:100])
+    return m
+
+
+# ------------------------------------------------------------------ voice: "Listen to this song" / "Rate this song"
+TTS_URL = os.environ.get('TTS_URL') or 'https://openai-edge-tts-9mrp.onrender.com/v1/audio/speech'
+TTS_VOICE = os.environ.get('TTS_VOICE') or 'en-NG-AbeoNeural'
+INTROS = ['Listen to this song.', 'Listen to this song until the end.', 'You have to hear this song.']
+OUTROS = ['Rate this song, and subscribe for more.', 'Did you like it? Rate this song, and subscribe.', 'Tell me what you think. Rate this song, and subscribe.']
+
+
+def tts_line(text, dest):
+    for i in range(5):                                   # the voice service sleeps on a free server: waking it takes a minute
+        try:
+            r = requests.post(TTS_URL, json={'input': text, 'voice': TTS_VOICE, 'response_format': 'mp3', 'speed': 1.0}, timeout=120)
+            if r.status_code == 200 and len(r.content) > 2000:
+                open(dest, 'wb').write(r.content)
+                return dest
+            print('tts status', r.status_code)
+        except Exception as e:
+            print('tts try', i + 1, str(e)[:100])
+        time.sleep(20)
+    return None
+
+
+def add_voice(song_path, job_id):
+    """intro voice + song + outro voice. Returns (audio path, seconds the song is pushed later, note)."""
+    if (os.environ.get('SONG_VOICE') or '1') == '0':
+        return song_path, 0.0, 'voice switched off'
+    h = sum(ord(c) for c in job_id)
+    vi = tts_line(INTROS[h % len(INTROS)], os.path.join(W, 'voice_in.mp3'))
+    vo = tts_line(OUTROS[(h // 3) % len(OUTROS)], os.path.join(W, 'voice_out.mp3'))
+    if not vi and not vo:
+        return song_path, 0.0, 'no voice (the voice service did not answer)'
+    norm = lambda src, dst: subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', src, '-af', 'loudnorm=I=-14:TP=-1.5:LRA=7,aformat=sample_rates=44100:channel_layouts=stereo', dst], check=True)
+    ins, fc, labels, off = [], [], [], 0.0
+    if vi:
+        norm(vi, os.path.join(W, 'vi.wav')); ins.append(os.path.join(W, 'vi.wav'))
+        fc.append(f'[{len(ins) - 1}:a]apad=pad_dur=0.5[a{len(ins) - 1}]'); labels.append(f'[a{len(ins) - 1}]')
+        off = audio_seconds(os.path.join(W, 'vi.wav')) + 0.5
+    ins.append(song_path)
+    fc.append(f'[{len(ins) - 1}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{len(ins) - 1}]'); labels.append(f'[a{len(ins) - 1}]')
+    if vo:
+        norm(vo, os.path.join(W, 'vo.wav')); ins.append(os.path.join(W, 'vo.wav'))
+        fc.append(f'[{len(ins) - 1}:a]adelay=700|700[a{len(ins) - 1}]'); labels.append(f'[a{len(ins) - 1}]')
+    out = os.path.join(W, 'song_voiced.mp3')
+    cmd = ['ffmpeg', '-y', '-loglevel', 'error']
+    for i in ins:
+        cmd += ['-i', i]
+    cmd += ['-filter_complex', ';'.join(fc) + ';' + ''.join(labels) + f'concat=n={len(labels)}:v=0:a=1[out]', '-map', '[out]', '-b:a', '192k', out]
+    subprocess.run(cmd, check=True)
+    return out, off, ('with voice' if (vi and vo) else 'only one voice line')
+
+
+# ------------------------------------------------------------------ pictures: one about every 5 seconds
+SHOT_VARIATIONS = ['wide establishing shot', 'medium shot', 'close-up on the face', 'low angle shot', 'over the shoulder shot',
+                   'silhouette against the light', 'close-up detail of the hands', 'wide shot from behind']
+
+
+def slot_prompt(job, slot, title, who, look):
+    secs = job.get('sections') or []
+    sec = secs[slot['sec']] if slot['sec'] < len(secs) else {}
+    sc = [str(x).strip() for x in (sec.get('scenes') or []) if str(x).strip()] or [str(sec.get('scene') or title)]
+    base = sc[min(len(sc) - 1, int(slot['pos'] * len(sc)))]
+    return f"{base}, {SHOT_VARIATIONS[slot['k'] % len(SHOT_VARIATIONS)]}, {who}, {look}, vertical, no text, no letters, no watermark".replace(', ,', ',')
+
+
+def respell_hint(job):
+    try:
+        return respell_map(job)
+    except Exception:
+        return {}
+
+
 # ------------------------------------------------------------------ main
+REVIEW = (os.environ.get('SONG_REVIEW') or '1') != '0'       # 1 = the finished video waits for your button before it goes to YouTube
+
+
+def review_buttons(job_id):
+    return {'inline_keyboard': [[{'text': '✅ Post to YouTube', 'callback_data': 'song_post:' + job_id}, {'text': '🗑 Skip it', 'callback_data': 'song_skip:' + job_id}]]}
+
+
+def post_to_youtube(video_url, title, desc):
+    r = requests.post(YT_URL, headers={'x-api-token': YT_TOKEN, 'Content-Type': 'application/json'},
+                      json={'video_url': video_url, 'title': title, 'description': desc, 'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
+    return r
+
+
+def post_job(job_id):
+    """you pressed Post: the saved video goes to YouTube channel A"""
+    done = sb_json(f'songs/{job_id}.done.json')
+    if not done:
+        raise RuntimeError('that video is no longer saved (it was already posted or skipped)')
+    url = public_url(done['video'])
+    r = post_to_youtube(url, done['yt_title'], done['desc'])
+    if r.status_code < 300:
+        tell(f'✅ Channel A: "{done["title"]}" is on YouTube ({done["seconds"]} s, {done["mode"]}).\n{r.text[:200]}')
+        sb_delete([f'songs/{job_id}.json', f'songs/{job_id}.done.json', done['video']])
+    else:
+        if TG_TOKEN and TG_CHAT:
+            requests.post(f'{TG_API}/bot{TG_TOKEN}/sendMessage', json={'chat_id': TG_CHAT, 'text': f'⚠️ The YouTube upload failed ({r.status_code}): {r.text[:300]}\nThe video is still saved. Press Post again to retry.', 'reply_markup': review_buttons(job_id)}, timeout=20)
+        sys.exit(1)
+
+
+def skip_job(job_id):
+    done = sb_json(f'songs/{job_id}.done.json') or {}
+    sb_delete([f'songs/{job_id}.json', f'songs/{job_id}.done.json', f'songs/{job_id}.status.json'] + ([done['video']] if done.get('video') else []))
+    tell('🗑 Skipped. The song video was deleted and nothing was posted.')
+
+
 def main(job_id):
     job = sb_json(f'songs/{job_id}.json')
     if not job:
@@ -275,7 +426,10 @@ def main(job_id):
         raise RuntimeError('the song has fewer than 4 lyric lines')
     tell(f'🎵 Making "{title}" now ({job.get("minutes", 3)} min, {"pictures" if mode == "pictures" else "lyrics on screen"}). The singing is made on Kaggle first, this takes about 20 minutes.')
     sb_put(f'songs/{job_id}.status.json', json.dumps({'job': job_id, 'state': 'queued', 'time': time.time()}).encode(), 'application/json')
-    ref = push_and_boot_kaggle(job)
+    jk = dict(job); jk['respell_map'] = respell_map(job)          # the singer gets sound-alike spellings; the screen keeps the real words
+    if jk['respell_map']:
+        print('respelling for the singer:', len(jk['respell_map']), 'words')
+    ref = push_and_boot_kaggle(jk)
     st = wait_for_audio(job_id, ref)
     files = st.get('files') or []
     cands = []
@@ -287,37 +441,62 @@ def main(job_id):
     if not cands:
         raise RuntimeError('the song files could not be downloaded from storage')
     print('candidates', cands)
+    # pick the take where the words are easiest to hear (it matches the lyrics best)
+    hint = lyric_hint(job, lines, jk['respell_map'])
     best = None
     for p in cands:
         dur = audio_seconds(p)
-        heard = hear(p)
+        heard = hear(p, hint)
         times, ratio = lv.align_lines(lines, heard, dur)
         print(f'{os.path.basename(p)}: {dur:.1f}s, heard {len(heard)} words, lyric match {ratio:.0%}')
+        if ratio < 0.5 and (os.environ.get('SONG_WHISPER_BIG') or '1') != '0':      # a second, closer listen with the biggest model
+            try:
+                heard2 = hear(p, hint, 'large-v3')
+                t2, r2 = lv.align_lines(lines, heard2, dur)
+                print(f'  large model: heard {len(heard2)} words, lyric match {r2:.0%}')
+                if r2 > ratio:
+                    times, ratio = t2, r2
+            except Exception as e:
+                print('  large model not used:', str(e)[:120])
         if best is None or ratio > best[0] + 0.03:
             best = (ratio, p, dur, times)
+        if ratio >= 0.75:
+            break
     ratio, audio, dur, times = best
     note = f'lyric match {ratio:.0%}' + ('' if ratio >= 0.35 else ' (low: the highlight timing is estimated)')
+    # the voice: "Listen to this song" at the start, "Rate this song" at the end
+    try:
+        audio_v, off, vnote = add_voice(audio, job_id)
+    except Exception as e:
+        print('voice failed:', str(e)[:200]); audio_v, off, vnote = audio, 0.0, 'no voice (it failed)'
+    if off > 0:
+        times = [{'start': t['start'] + off, 'end': t['end'] + off} for t in times]
+    dur_v = audio_seconds(audio_v)
+    note += '; ' + vnote
     pictures = {}
+    slots = None
     extra_files = []
     if mode == 'pictures':
+        slots = lv.plan_slots(job, lines, times, dur_v)
         look = str(job.get('picture_style') or 'cinematic, warm light, film look')
         who = str(job.get('character_look') or '')
+        tell(f'🖼 Making {len(slots)} pictures (a new one about every 5 seconds). This takes a while.')
         refs = None
-        for si, sec in enumerate(job.get('sections') or []):
-            pr = f"{sec.get('scene') or title}, {who}, {look}, vertical, no text, no letters, no watermark".replace(', ,', ',')
-            pictures[si] = get_picture(pr, 1000 + si * 7, os.path.join(W, f'pic{si}.jpg'), refs)
-            if refs is None and who and pictures[si] and AGNES_KEYS:
+        for sl in slots:
+            pr = slot_prompt(job, sl, title, who, look)
+            pictures[sl['k']] = get_picture(pr, 1000 + sl['k'] * 7, os.path.join(W, f'pic{sl["k"]}.jpg'), refs)
+            if refs is None and who and pictures[sl['k']] and AGNES_KEYS:     # the first picture becomes the face/outfit reference for the rest
                 try:
                     rp = f'songs/{job_id}_ref.jpg'
-                    sb_put(rp, open(pictures[si], 'rb').read(), 'image/jpeg')
+                    sb_put(rp, open(pictures[sl['k']], 'rb').read(), 'image/jpeg')
                     refs = [public_url(rp)]; extra_files.append(rp)
                 except Exception as e:
                     print('reference not saved', e)
         missing = sum(1 for v in pictures.values() if not v)
         if missing:
-            note += f'; {missing} picture(s) could not be made, a colour background was used'
+            note += f'; {missing} picture(s) could not be made, the one before was kept'
     out = os.path.join(W, 'song.mp4')
-    info = lv.render_video(job, lines, times, audio, out, mode, pictures)
+    info = lv.render_video(job, lines, times, audio_v, out, mode, pictures, slots=slots)
     print(info)
     stamp = int(time.time()); path = f'songs/{job_id}_{stamp}.mp4'
     sb_put(path, open(out, 'rb').read(), 'video/mp4')
@@ -326,8 +505,23 @@ def main(job_id):
     desc = str(job.get('yt_description') or title).strip()
     tags = ' '.join(job.get('hashtags') or ['#shorts', '#music'])
     desc = (desc + '\n\n' + tags + '\n\nOriginal song, written and sung with AI.')[:4500]
-    r = requests.post(YT_URL, headers={'x-api-token': YT_TOKEN, 'Content-Type': 'application/json'},
-                      json={'video_url': url, 'title': yt_title, 'description': desc, 'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
+    if REVIEW:
+        # nothing is posted yet: the finished video comes to Telegram with two buttons
+        sb_put(f'songs/{job_id}.done.json', json.dumps({'id': job_id, 'video': path, 'yt_title': yt_title, 'desc': desc, 'title': title, 'seconds': info['seconds'], 'mode': mode, 'note': note}).encode(), 'application/json')
+        cap = f'🎵 {title} ({info["seconds"]} s, {mode}, {note})\n\nPost it to YouTube channel A?'[:1000]
+        sent = False
+        try:
+            if os.path.getsize(out) < 49 * 1024 * 1024 and TG_TOKEN and TG_CHAT:
+                rr = requests.post(f'{TG_API}/bot{TG_TOKEN}/sendVideo', data={'chat_id': TG_CHAT, 'caption': cap, 'supports_streaming': 'true', 'reply_markup': json.dumps(review_buttons(job_id))},
+                                   files={'video': open(out, 'rb')}, timeout=300)
+                sent = rr.status_code < 300
+        except Exception as e:
+            print('telegram video failed', e)
+        if not sent and TG_TOKEN and TG_CHAT:
+            requests.post(f'{TG_API}/bot{TG_TOKEN}/sendMessage', json={'chat_id': TG_CHAT, 'text': cap + '\n\nWatch it here: ' + url, 'reply_markup': review_buttons(job_id)}, timeout=20)
+        sb_delete([f'songs/{job_id}.status.json'] + files + extra_files)
+        return
+    r = post_to_youtube(url, yt_title, desc)
     ok = r.status_code < 300
     try:
         if os.path.getsize(out) < 49 * 1024 * 1024 and TG_TOKEN and TG_CHAT:
@@ -342,9 +536,16 @@ def main(job_id):
         tell(f'⚠️ The song video "{title}" was made but the YouTube upload failed ({r.status_code}): {r.text[:300]}\nVideo: {url}')
         sys.exit(1)
 
+
 if __name__ == '__main__':
     try:
-        main(sys.argv[1])
+        act = (sys.argv[2] if len(sys.argv) > 2 else 'make').strip().lower()
+        if act == 'post':
+            post_job(sys.argv[1])
+        elif act == 'skip':
+            skip_job(sys.argv[1])
+        else:
+            main(sys.argv[1])
     except SystemExit:
         raise
     except Exception as e:
