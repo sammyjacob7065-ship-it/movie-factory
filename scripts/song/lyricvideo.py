@@ -8,6 +8,10 @@ import difflib, glob, math, os, re, subprocess, sys, urllib.parse
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+try:
+    import cv2
+except Exception:                                   # without OpenCV the pictures use the plain slow push-in
+    cv2 = None
 
 W, H, FPS = 1080, 1920, 30
 YELLOW = (255, 210, 31)
@@ -18,6 +22,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # ---------------------------------------------------------------- lyrics -> lines
 def norm_word(w):
     return re.sub(r"[^a-z0-9']", "", str(w).lower()).strip("'")
+
+
+def skel(w):
+    """a word's rough sound: first letter + its consonants (night/nite, wetin/wetn). Short words stay as they are."""
+    w = re.sub(r"[^a-z]", "", str(w).lower())
+    if len(w) <= 3:
+        return w
+    return re.sub(r"(.)\1+", r"\1", w[0] + re.sub(r"[aeiouyh]", "", w[1:]))
 
 
 def flatten_lines(job):
@@ -55,7 +67,7 @@ def align_lines(lines, heard, duration):
     heard = [heard[k] for k in keep]
     anchors = {}                              # lyric word index -> time
     if hw:
-        sm = difflib.SequenceMatcher(None, [x[1] for x in lw], hw, autojunk=False)
+        sm = difflib.SequenceMatcher(None, [skel(x[1]) for x in lw], [skel(h) for h in hw], autojunk=False)
         for a, b, size in sm.get_matching_blocks():
             if size >= 2 or (size == 1 and len(lw[a][1]) >= 4):
                 for k in range(size):
@@ -378,6 +390,125 @@ def kenburns(big, p, flip):
     return np.asarray(Image.fromarray(crop).resize((W, H), Image.BILINEAR), np.uint8)
 
 
+# ---------------------------------------------------------------- 2D parallax pictures, a new picture about every 5 seconds
+SLOT_SECONDS = 5.0
+CAMERAS = ['push', 'truck_r', 'pull', 'truck_l', 'push_rise', 'truck_r_pull']
+DEPTH_URLS = ['https://github.com/isl-org/MiDaS/releases/download/v2_1/model-small.onnx']
+_DEPTH = {'tried': False, 'sess': None}
+
+
+def plan_slots(job, lines, times, dur, every=SLOT_SECONDS):
+    """Cut the song into slots of about `every` seconds. Each slot knows which section is being sung and how far into it we are."""
+    n = max(1, int(round(float(dur) / every)))
+    L = float(dur) / n
+    rng = {}
+    for ln in lines:
+        a, b = times[ln['i']]['start'], times[ln['i']]['end']
+        r = rng.setdefault(ln['sec'], [a, b])
+        r[0], r[1] = min(r[0], a), max(r[1], b)
+    slots = []
+    for k in range(n):
+        t0, t1 = k * L, (k + 1) * L
+        tm = (t0 + t1) / 2.0
+        best, bd = None, 1e9
+        for si, (a, b) in rng.items():
+            d = 0.0 if a <= tm <= b else min(abs(tm - a), abs(tm - b))
+            if d < bd:
+                best, bd = si, d
+        a, b = rng[best]
+        slots.append({'k': k, 't0': t0, 't1': t1, 'sec': best, 'pos': min(1.0, max(0.0, (tm - a) / max(1.0, b - a)))})
+    return slots
+
+
+def _depth_session():
+    if _DEPTH['tried']:
+        return _DEPTH['sess']
+    _DEPTH['tried'] = True
+    try:
+        import onnxruntime as ort
+        import requests
+        path = os.path.join(os.environ.get('RUNNER_TEMP') or '/tmp', 'depth_midas_small.onnx')
+        if not (os.path.exists(path) and os.path.getsize(path) > 10_000_000):
+            for u in DEPTH_URLS:
+                r = requests.get(u, timeout=(20, 300), allow_redirects=True)
+                if r.status_code == 200 and len(r.content) > 10_000_000:
+                    open(path, 'wb').write(r.content)
+                    break
+        if os.path.exists(path) and os.path.getsize(path) > 10_000_000:
+            _DEPTH['sess'] = ort.InferenceSession(path, providers=['CPUExecutionProvider'])
+            print('depth model loaded')
+    except Exception as e:
+        print('depth model not used:', str(e)[:100])
+    return _DEPTH['sess']
+
+
+def estimate_depth(rgb):
+    """0 = far ... 1 = near. A real depth model when it can be loaded, else a guess: lower and central parts are nearer."""
+    h, w = rgb.shape[:2]
+    d = None
+    sess = _depth_session()
+    if sess is not None:
+        try:
+            x = cv2.resize(rgb.astype(np.float32) / 255.0, (256, 256), interpolation=cv2.INTER_AREA)
+            x = (x - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+            x = np.ascontiguousarray(x.transpose(2, 0, 1)[None].astype(np.float32))
+            out = sess.run(None, {sess.get_inputs()[0].name: x})[0]
+            d = cv2.resize(np.squeeze(out).astype(np.float32), (w, h), interpolation=cv2.INTER_CUBIC)
+        except Exception as e:
+            print('depth estimate failed:', str(e)[:100])
+            d = None
+    if d is None:
+        yy = np.linspace(0, 1, h, dtype=np.float32)[:, None] * np.ones((1, w), np.float32)
+        xx = np.linspace(-1, 1, w, dtype=np.float32)[None, :] * np.ones((h, 1), np.float32)
+        g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        detail = cv2.GaussianBlur(np.abs(g - cv2.GaussianBlur(g, (0, 0), 6)), (0, 0), max(h, w) / 25.0)
+        detail = detail / (detail.max() + 1e-6)
+        d = 0.35 * yy + 0.35 * detail + 0.30 * np.exp(-(xx ** 2) / 0.35 - ((yy - 0.55) ** 2) / 0.25)
+    lo, hi = np.percentile(d, [2, 98])
+    d = np.clip((d - lo) / max(hi - lo, 1e-6), 0, 1).astype(np.float32)
+    d = cv2.GaussianBlur(d, (0, 0), max(h, w) / 160.0)
+    return np.clip(d, 0, 1).astype(np.float32)
+
+
+class Parallax:
+    """One picture + its depth. frame(p, kind): the camera moves while near parts move more than far parts, so the picture feels 3D."""
+    AMP = 46.0
+
+    def __init__(self, big):
+        self.big = np.ascontiguousarray(big)
+        bh, bw = big.shape[:2]
+        self.bh, self.bw = bh, bw
+        self.D = cv2.resize(estimate_depth(big), (bw, bh)) if cv2 is not None else None
+        self.ox, self.oy = (bw - W) // 2, (bh - H) // 2
+        gx, gy = np.meshgrid(np.arange(W, dtype=np.float32) + self.ox, np.arange(H, dtype=np.float32) + self.oy)
+        self.gx, self.gy = gx, gy
+        self.Dw = self.D[self.oy:self.oy + H, self.ox:self.ox + W].astype(np.float32)
+
+    def frame(self, p, kind='push'):
+        p = min(1.0, max(0.0, p))
+        e = p * p * (3 - 2 * p)
+        zoom, tx, ty = 0.0, 0.0, 0.0
+        if kind == 'push':
+            zoom = 0.16 * e
+        elif kind == 'pull':
+            zoom = 0.16 * (1 - e)
+        elif kind == 'truck_r':
+            zoom, tx = 0.05 + 0.04 * e, (e - 0.5) * 2
+        elif kind == 'truck_l':
+            zoom, tx = 0.05 + 0.04 * e, -(e - 0.5) * 2
+        elif kind == 'push_rise':
+            zoom, ty = 0.12 * e, (e - 0.5) * 1.2
+        else:                                   # truck_r_pull
+            zoom, tx = 0.14 * (1 - e), (e - 0.5) * 1.6
+        k = 0.30 + 1.4 * self.Dw
+        sc = 1.0 / (1.0 + zoom * k)
+        cx, cy = self.bw / 2.0, self.bh / 2.0
+        mx = cx + (self.gx - cx) * sc + tx * (self.Dw - 0.35) * self.AMP
+        my = cy + (self.gy - cy) * sc + ty * (self.Dw - 0.35) * self.AMP
+        return cv2.remap(self.big, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+
 def section_gradient(k, top, bottom):
     shift = ((k * 37) % 90) - 45
     t2 = tuple(int(min(255, max(0, v + shift))) for v in top)
@@ -386,7 +517,7 @@ def section_gradient(k, top, bottom):
 
 
 # ---------------------------------------------------------------- the video
-def render_video(job, lines, times, audio_path, out_path, mode='lyrics', pictures=None, log=print):
+def render_video(job, lines, times, audio_path, out_path, mode='lyrics', pictures=None, log=print, slots=None):
     """mode 'lyrics': full-screen lyrics on a moving colour background, the sung line is yellow.
     mode 'pictures': one picture per section (Ken Burns) and 3 caption lines at the bottom, the sung line is yellow.
     pictures: {section index: image path or None}"""
@@ -417,7 +548,13 @@ def render_video(job, lines, times, audio_path, out_path, mode='lyrics', picture
         mem = [ln['i'] for ln in lines if ln['sec'] == s]
         sec_time[s] = (times[mem[0]]['start'], times[mem[-1]]['end'])
     pic_arr = {}
-    if mode == 'pictures':
+    if mode == 'pictures' and slots and cv2 is None:           # no OpenCV: one picture per section, as before
+        pm = {}
+        for sl in slots:
+            pm.setdefault(sl['sec'], (pictures or {}).get(sl['k']))
+        pictures = pm
+    slot_info = bool(mode == 'pictures' and slots and cv2 is not None)
+    if mode == 'pictures' and not slot_info:
         for s in sec_ids:
             pth = (pictures or {}).get(s)
             try:
@@ -428,6 +565,45 @@ def render_video(job, lines, times, audio_path, out_path, mode='lyrics', picture
         big_grads = {s: np.pad(g, ((140, 140), (80, 80), (0, 0)), mode='edge') for s, g in grads.items()}
         for s, g in big_grads.items():
             pic_arr[s] = g
+    par_cache = {}
+
+    def par_for(k):
+        if k not in par_cache:
+            pth = (pictures or {}).get(k)
+            big = None
+            if pth:
+                try:
+                    big = fit_picture(pth)
+                except Exception:
+                    big = None
+            if big is None:                                   # no picture for this slot: use the nearest earlier one, else a colour wash
+                for kk in range(k - 1, -1, -1):
+                    if kk in par_cache and par_cache[kk] is not None:
+                        par_cache[k] = par_cache[kk]
+                        return par_cache[k]
+                g = section_gradient(slots[k]['sec'], top, bottom)
+                big = np.pad(g, ((140, 140), (80, 80), (0, 0)), mode='edge')
+            par_cache[k] = Parallax(big)
+            for old_k in [x for x in par_cache if x < k - 2]:
+                par_cache.pop(old_k, None)
+        return par_cache[k]
+
+    def slot_frame(t):
+        n = len(slots)
+        k = n - 1
+        for j, sl in enumerate(slots):
+            if t < sl['t1']:
+                k = j
+                break
+        sl = slots[k]
+        p = (t - sl['t0']) / max(0.1, sl['t1'] - sl['t0'])
+        fr = par_for(k).frame(p, CAMERAS[k % len(CAMERAS)])
+        if k + 1 < n and sl['t1'] - t < 0.6:                  # soft dissolve into the next picture
+            q = 1.0 - (sl['t1'] - t) / 0.6
+            nx = par_for(k + 1).frame(0.0, CAMERAS[(k + 1) % len(CAMERAS)])
+            fr = (fr.astype(np.uint16) * int((1 - q) * 256) + nx.astype(np.uint16) * int(q * 256) >> 8).astype(np.uint8)
+        return fr
+
     cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', str(FPS), '-i', '-',
            '-i', audio_path, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
            '-c:a', 'aac', '-b:a', '192k', '-shortest', '-movflags', '+faststart', out_path]
@@ -461,17 +637,21 @@ def render_video(job, lines, times, audio_path, out_path, mode='lyrics', picture
                 page_active = active if (active is not None and active in pages[pi]) else None
                 prem, inv = layers.layer(pi, page_active)
             else:
-                sec = lines[active]['sec'] if active is not None else lines[pages[pi][0]]['sec']
-                s0, s1 = sec_time[sec]
-                p = min(1.0, max(0.0, (t - s0) / max(1.0, s1 - s0)))
-                frame = kenburns(pic_arr[sec], p, sec % 2 == 1)
-                # cross-fade to the next section's picture near its start
-                nxt = sec + 1
-                if nxt in sec_time and sec_time[nxt][0] - t < 0.7 and sec_time[nxt][0] - t > -0.0 and pic_arr.get(nxt) is not None:
-                    q = 1.0 - (sec_time[nxt][0] - t) / 0.7
-                    other = kenburns(pic_arr[nxt], 0.0, nxt % 2 == 1)
-                    frame = (frame.astype(np.uint16) * int((1 - q) * 256) + other.astype(np.uint16) * int(q * 256) >> 8).astype(np.uint8)
-                prem, inv = layers.layer(pi, active)
+                if slot_info:
+                    frame = slot_frame(t)
+                    prem, inv = layers.layer(pi, active)
+                else:
+                    sec = lines[active]['sec'] if active is not None else lines[pages[pi][0]]['sec']
+                    s0, s1 = sec_time[sec]
+                    p = min(1.0, max(0.0, (t - s0) / max(1.0, s1 - s0)))
+                    frame = kenburns(pic_arr[sec], p, sec % 2 == 1)
+                    # cross-fade to the next section's picture near its start
+                    nxt = sec + 1
+                    if nxt in sec_time and sec_time[nxt][0] - t < 0.7 and sec_time[nxt][0] - t > -0.0 and pic_arr.get(nxt) is not None:
+                        q = 1.0 - (sec_time[nxt][0] - t) / 0.7
+                        other = kenburns(pic_arr[nxt], 0.0, nxt % 2 == 1)
+                        frame = (frame.astype(np.uint16) * int((1 - q) * 256) + other.astype(np.uint16) * int(q * 256) >> 8).astype(np.uint8)
+                    prem, inv = layers.layer(pi, active)
             # text layer on top
             fade = min(1.0, max(0.0, (t - pstart[pi]) / 0.30)) if pi > 0 and mode == 'lyrics' else 1.0
             if fade >= 0.999:
