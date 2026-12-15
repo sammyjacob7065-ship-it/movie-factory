@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         type: string
+      action:
+        description: 'make = make the song video, post = post the saved video to YouTube, skip = delete it'
+        required: false
+        default: 'make'
+        type: string
 
 concurrency:
   group: song-video
@@ -54,6 +59,8 @@ jobs:
       YT_URL: ${{ inputs.yt_url }}
       YT_PRIVACY: ${{ inputs.privacy }}
       AGNES_KEYS: ${{ inputs.agnes_keys }}
+      ACTION: ${{ inputs.action }}
+      SONG_REVIEW: '1'          # 1 = the finished video waits for your Post button; 0 = it goes straight to YouTube
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -70,8 +77,8 @@ jobs:
           ffmpeg -version | head -1
       - name: Install Python packages
         run: |
-          pip install --quiet kaggle six python-dateutil python-slugify tqdm urllib3 certifi requests numpy pillow faster-whisper
-          python -c "import six, dateutil, slugify, tqdm, urllib3, certifi, requests, numpy, PIL, faster_whisper; print('packages ok')"
+          pip install --quiet kaggle six python-dateutil python-slugify tqdm urllib3 certifi requests numpy pillow faster-whisper "opencv-python-headless<5" onnxruntime
+          python -c "import six, dateutil, slugify, tqdm, urllib3, certifi, requests, numpy, PIL, faster_whisper, cv2; print('packages ok')"
       - name: Download fonts
         run: |
           mkdir -p scripts/song/fonts
@@ -86,7 +93,7 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: python scripts/song/run_song_job.py "$JOB"
+        run: python scripts/song/run_song_job.py "$JOB" "${ACTION:-make}"
       - name: Tell Telegram if the job crashed
         if: failure()
         run: |
