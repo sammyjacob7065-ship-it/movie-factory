@@ -139,6 +139,8 @@ def generate_audio():
     raw_style = str(JOB.get("style_tags") or "uplifting pop, clear vocals").strip()
     vocal_lock = "acapella start, immediate vocal entry at 0:00, zero intro, continuous singing, vocal-driven, no instrumental solo"
     full_prompt = f"{vocal_lock}, {raw_style}" if "zero intro" not in raw_style.lower() else raw_style
+    # v202: the voice must sit on top of the beat so every word is heard
+    full_prompt = (full_prompt + ", clear prominent lead vocal, vocals upfront and louder than the drums and bass, every word clearly pronounced")[:500]
 
     body = {"prompt": full_prompt, "lyrics": formatted_lyrics, "audio_duration": secs,
             "vocal_language": "en", "thinking": False, "use_cot_caption": False, "use_cot_language": False,
