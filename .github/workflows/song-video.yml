@@ -79,6 +79,12 @@ jobs:
         run: |
           pip install --quiet kaggle six python-dateutil python-slugify tqdm urllib3 certifi requests numpy pillow faster-whisper "opencv-python-headless<5" onnxruntime
           python -c "import six, dateutil, slugify, tqdm, urllib3, certifi, requests, numpy, PIL, faster_whisper, cv2; print('packages ok')"
+      - name: Install the voice splitter (optional, the job still works without it)
+        continue-on-error: true
+        run: |
+          pip install --quiet "numpy<2" torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple || true
+          pip install --quiet "demucs==4.0.1" soundfile || true
+          python -c "import demucs; print('demucs ok')" || echo "demucs not available: the voice will only be lifted with a filter"
       - name: Download fonts
         run: |
           mkdir -p scripts/song/fonts
