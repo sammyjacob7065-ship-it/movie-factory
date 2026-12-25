@@ -116,17 +116,27 @@ def push_with_accelerator(d, accel=None):
     if r.returncode != 0:
         raise RuntimeError('Kaggle push failed: ' + (r.stderr or r.stdout)[-500:])
 
-def push_and_boot_kaggle(job, queue_switch_min=3.5):
-    """Locked to song-engine-b. Clears any stuck session, tries P100 first for 3.5 min, then auto-fails over to T4 if queued."""
+def push_and_boot_kaggle(job, queue_wait_min=45):
+    """Pushes the notebook ONCE and waits patiently in Kaggle's queue.
+    It never pushes again while an earlier session of this notebook is still queued or running:
+    every extra push is another GPU session, and Kaggle allows only 2 at a time."""
     user = os.environ['KAGGLE_USERNAME'].strip()
     slug = 'song-engine-b'
     ref = f'{user}/{slug}'
 
-    st = kaggle_state(ref)
-    if st in ('RUNNING', 'QUEUED'):
-        print(f'Previous {ref} is {st}; cancelling it automatically so this job can start...')
-        kaggle_cancel(ref)
-        time.sleep(8)
+    # 1. an older session still alive? try to cancel it, otherwise wait for it to end. Never pile a new one on top.
+    t_old = time.time(); told = False
+    while True:
+        st = kaggle_state(ref)
+        if st not in ('RUNNING', 'QUEUED'):
+            break
+        if not told:
+            tell(f'⚠️ An older Kaggle session of {slug} is still {st}. Waiting for it to end. To save time: open kaggle.com/code, open {slug}, and press Stop session.')
+            kaggle_cancel(ref)
+            told = True
+        if time.time() - t_old > 12 * 60:
+            raise RuntimeError(f'An older Kaggle session of {slug} is still {st} after 12 minutes. Open kaggle.com/code, open {slug}, press Stop session, then send the song again.')
+        time.sleep(20)
 
     tpl = pathlib.Path(HERE, 'kaggle_acestep.py').read_text()
     jb = base64.b64encode(json.dumps(job).encode()).decode()
@@ -138,33 +148,31 @@ def push_and_boot_kaggle(job, queue_switch_min=3.5):
         'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true',
         'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
 
-    accelerators = ['NvidiaTeslaP100', 'NvidiaTeslaT4', None]
-    for idx, accel in enumerate(accelerators):
-        label = accel or 'default GPU'
-        print(f'Pushing {ref} with {label}...')
-        t_push = time.time()
-        push_with_accelerator(d, accel)
+    # 2. ONE push, default GPU (the P100 is retired; Kaggle gives a T4 anyway)
+    print(f'Pushing {ref} once (default GPU)...')
+    t_push = time.time()
+    push_with_accelerator(d, None)
 
-        # Wait up to queue_switch_min minutes for Kaggle to transition out of QUEUED into RUNNING
-        if idx < len(accelerators) - 1:
-            booted = False
-            while time.time() - t_push < queue_switch_min * 60:
-                time.sleep(20)
-                ks = kaggle_state(ref)
-                print(f'[{label}] kaggle says: {ks} ({int(time.time() - t_push)}s)')
-                st_file = sb_json(f'songs/{job["id"]}.status.json')
-                if ks == 'RUNNING' or (st_file and st_file.get('time', 0) > t_push - 30 and st_file.get('state') != 'queued'):
-                    booted = True
-                    break
-                if ks in ('ERROR', 'CANCEL_ACKNOWLEDGED'):
-                    break
-            if booted:
-                print(f'Kaggle booted on {label}!')
-                return ref
-            print(f'{label} still queued after {queue_switch_min} min -> switching to next GPU type...')
-            kaggle_cancel(ref)
-            time.sleep(6)
-    return ref
+    # 3. wait in Kaggle's queue without pushing again
+    told5 = told15 = False
+    while time.time() - t_push < queue_wait_min * 60:
+        time.sleep(20)
+        ks = kaggle_state(ref)
+        waited = int(time.time() - t_push)
+        print(f'kaggle says: {ks} ({waited}s)')
+        st_file = sb_json(f'songs/{job["id"]}.status.json')
+        if ks == 'RUNNING' or (st_file and st_file.get('time', 0) > t_push - 30 and st_file.get('state') != 'queued'):
+            print('Kaggle booted!')
+            return ref
+        if ks in ('ERROR', 'CANCEL_ACKNOWLEDGED'):
+            raise RuntimeError(f'Kaggle stopped the session before it started ({ks}). Check the notebook log on kaggle.com/code/{ref}')
+        if waited > 5 * 60 and not told5:
+            tell('⏳ Kaggle has no free GPU right now, so the song is waiting in its queue. This is normal at busy hours. I will keep waiting (up to 45 minutes) and will not start a second one.')
+            told5 = True
+        if waited > 15 * 60 and not told15:
+            tell('⏳ Still in the Kaggle queue after 15 minutes. Still waiting.')
+            told15 = True
+    raise RuntimeError(f'Kaggle gave no GPU in {queue_wait_min} minutes. Try again later (night time is usually quieter). The waiting session on kaggle.com/code/{ref} will be cleaned up automatically on the next song.')
 
 def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
     """watch the status file the Kaggle notebook writes; also watch what Kaggle itself says, so a stuck job is explained, not just 'timed out'"""
@@ -330,6 +338,68 @@ def tts_line(text, dest):
     return None
 
 
+# ------------------------------------------------------------------ vocals forward: split the song, lift the voice, duck the beat
+def split_vocals(audio, outdir):
+    """Demucs splits the song into the singer and the beat. Returns (vocals.wav, beat.wav) or (None, None) if it cannot."""
+    try:
+        import demucs  # noqa: F401
+    except Exception:
+        print('demucs is not installed: vocal split skipped'); return None, None
+    try:
+        os.makedirs(outdir, exist_ok=True)
+        r = subprocess.run([sys.executable, '-m', 'demucs.separate', '-n', 'htdemucs', '--two-stems=vocals', '-o', outdir, audio],
+                           capture_output=True, text=True, timeout=1500)
+        if r.returncode != 0:
+            print('demucs failed:', (r.stderr or r.stdout)[-300:]); return None, None
+        base = os.path.splitext(os.path.basename(audio))[0]
+        voc = os.path.join(outdir, 'htdemucs', base, 'vocals.wav'); beat = os.path.join(outdir, 'htdemucs', base, 'no_vocals.wav')
+        if os.path.exists(voc) and os.path.exists(beat):
+            return voc, beat
+    except Exception as e:
+        print('vocal split error:', str(e)[:200])
+    return None, None
+
+
+def mix_vocals_forward(voc, beat, out):
+    """Voice on top, beat ducked under every word (sidechain), same loudness as before."""
+    fc = ('[0:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[vk][vm];'
+          '[1:a]aformat=sample_rates=44100:channel_layouts=stereo[bt];'
+          '[bt][vk]sidechaincompress=threshold=0.02:ratio=10:attack=5:release=300:makeup=1[bd];'
+          '[vm]highpass=f=90,acompressor=threshold=0.12:ratio=3:attack=5:release=120,volume=1.35[v];'
+          '[bd]volume=0.75[b];'
+          '[v][b]amix=inputs=2:normalize=0,alimiter=limit=0.95,loudnorm=I=-14:TP=-1.5:LRA=7[o]')
+    r = subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', voc, '-i', beat, '-filter_complex', fc, '-map', '[o]', '-b:a', '192k', out], capture_output=True, text=True)
+    return r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 20000
+
+
+def presence_boost(audio, out):
+    """Fallback when the split is not possible: lift the speech range and tame the low beat."""
+    af = 'equalizer=f=2500:t=q:w=1.2:g=4,equalizer=f=120:t=q:w=1:g=-3,acompressor=threshold=0.15:ratio=2.5,loudnorm=I=-14:TP=-1.5:LRA=7'
+    r = subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', audio, '-af', af, '-b:a', '192k', out], capture_output=True, text=True)
+    return r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 20000
+
+
+
+def align_with_cov(lines, heard, dur):
+    """lv.align_lines plus, per line, how much of it was really sung (None = Whisper heard too little to tell)"""
+    times, ratio = lv.align_lines(lines, heard, dur)
+    return times, ratio, getattr(lv.align_lines, 'cov', None)
+
+
+def drop_unsung(lines, times, cov, min_cov=0.5):
+    """A caption must be sung. Lines the singer skipped or changed too much are taken off the screen.
+    If Whisper could not tell (too few words heard), nothing is removed."""
+    if not cov or len(cov) != len(lines):
+        return lines, times, []
+    keep = [k for k, c in enumerate(cov) if c >= min_cov]
+    if len(keep) < max(3, int(len(lines) * 0.4)):        # most lines look unsung: Whisper probably failed, do not guess
+        return lines, times, []
+    dropped = [lines[k]['text'] for k in range(len(lines)) if k not in keep]
+    new_lines = [dict(lines[k], i=j) for j, k in enumerate(keep)]
+    return new_lines, [times[k] for k in keep], dropped
+
+
+
 def add_voice(song_path, job_id):
     """intro voice + song + outro voice. Returns (audio path, seconds the song is pushed later, note)."""
     if (os.environ.get('SONG_VOICE') or '1') == '0':
@@ -447,23 +517,49 @@ def main(job_id):
     for p in cands:
         dur = audio_seconds(p)
         heard = hear(p, hint)
-        times, ratio = lv.align_lines(lines, heard, dur)
+        times, ratio, cov = align_with_cov(lines, heard, dur)
         print(f'{os.path.basename(p)}: {dur:.1f}s, heard {len(heard)} words, lyric match {ratio:.0%}')
         if ratio < 0.5 and (os.environ.get('SONG_WHISPER_BIG') or '1') != '0':      # a second, closer listen with the biggest model
             try:
                 heard2 = hear(p, hint, 'large-v3')
-                t2, r2 = lv.align_lines(lines, heard2, dur)
+                t2, r2, c2 = align_with_cov(lines, heard2, dur)
                 print(f'  large model: heard {len(heard2)} words, lyric match {r2:.0%}')
                 if r2 > ratio:
-                    times, ratio = t2, r2
+                    times, ratio, cov = t2, r2, c2
             except Exception as e:
                 print('  large model not used:', str(e)[:120])
         if best is None or ratio > best[0] + 0.03:
-            best = (ratio, p, dur, times)
+            best = (ratio, p, dur, times, cov)
         if ratio >= 0.75:
             break
-    ratio, audio, dur, times = best
-    note = f'lyric match {ratio:.0%}' + ('' if ratio >= 0.35 else ' (low: the highlight timing is estimated)')
+    ratio, audio, dur, times, cov = best
+    # vocals forward: the singer louder than the beat, and the captions timed on the clean voice
+    try:
+        voc, beat = split_vocals(audio, os.path.join(W, 'stems'))
+        boosted = os.path.join(W, 'song_forward.mp3'); how = ''
+        if voc and mix_vocals_forward(voc, beat, boosted):
+            how = 'voice split and lifted over the beat'
+            try:
+                heard_v = hear(voc, hint)
+                t_v, r_v, c_v = align_with_cov(lines, heard_v, dur)
+                print(f'clean voice: heard {len(heard_v)} words, lyric match {r_v:.0%} (mixed track was {ratio:.0%})')
+                if r_v >= ratio - 0.02:
+                    times, ratio, cov = t_v, max(ratio, r_v), c_v
+            except Exception as e:
+                print('clean-voice timing skipped:', str(e)[:120])
+        elif presence_boost(audio, boosted):
+            how = 'voice range lifted (no split)'
+        if how:
+            audio = boosted; print('audio:', how)
+    except Exception as e:
+        print('vocal forward skipped:', str(e)[:200]); how = ''
+    note = (how + '; ' if how else '') + f'lyric match {ratio:.0%}' + ('' if ratio >= 0.35 else ' (low: the highlight timing is estimated)')
+    lines, times, dropped = drop_unsung(lines, times, cov)
+    if dropped:
+        note += f'; {len(dropped)} line(s) were not sung and are NOT shown'
+        tell('⚠️ The singer did not sing these lines, so they are not shown as captions (you only see what you hear):\n' + '\n'.join('• ' + d[:80] for d in dropped[:8]))
+    if ratio < 0.6:
+        tell(f'⚠️ The singer followed only {ratio:.0%} of your lyrics in this take. If it sounds wrong, send the song again for a new take.')
     # the voice: "Listen to this song" at the start, "Rate this song" at the end
     try:
         audio_v, off, vnote = add_voice(audio, job_id)

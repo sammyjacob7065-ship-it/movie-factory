@@ -66,13 +66,16 @@ def align_lines(lines, heard, duration):
     hw = [hw[k] for k in keep]
     heard = [heard[k] for k in keep]
     anchors = {}                              # lyric word index -> time
+    aend = {}                                 # lyric word index -> time the word ended
     if hw:
         sm = difflib.SequenceMatcher(None, [skel(x[1]) for x in lw], [skel(h) for h in hw], autojunk=False)
         for a, b, size in sm.get_matching_blocks():
             if size >= 2 or (size == 1 and len(lw[a][1]) >= 4):
                 for k in range(size):
                     anchors[a + k] = float(heard[b + k][1])
+                    aend[a + k] = float(heard[b + k][2])
     ratio = len(anchors) / float(n)
+    align_lines.cov = None                    # per line: share of its words that were really sung (None = could not tell)
     if ratio < 0.2:
         return _spread(lines, lw, heard, duration), ratio
     # time for every lyric word: straight lines between anchors, an average word length outside them
@@ -102,11 +105,19 @@ def align_lines(lines, heard, duration):
     for k, (li, _) in enumerate(lw):
         first.setdefault(li, k)
         last[li] = k
-    times = []
+    times = []; cov = []
     for ln in lines:
-        s = max(0.0, tw[first[ln['i']]])
-        e = tw[last[ln['i']]] + min(0.9, avg + 0.25)
+        f0, l0 = first[ln['i']], last[ln['i']]
+        ids = [k for k in range(f0, l0 + 1) if k in anchors]
+        cov.append(len(ids) / float(l0 - f0 + 1))
+        if ids:      # timed by the words that were really heard: first heard word in, last heard word out
+            lead = min(2, ids[0] - f0); tail = min(2, l0 - ids[-1])
+            s = max(0.0, anchors[ids[0]] - avg * lead - 0.08)
+            e = aend.get(ids[-1], anchors[ids[-1]] + avg) + avg * tail + 0.2
+        else:
+            s = max(0.0, tw[f0]); e = tw[l0] + min(0.9, avg + 0.25)
         times.append({'start': s, 'end': min(duration, max(e, s + 0.8))})
+    align_lines.cov = cov
     return _tidy(times, duration), ratio
 
 
