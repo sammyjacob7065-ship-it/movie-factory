@@ -7,7 +7,7 @@ ACTION=post  : the saved video goes to YouTube (channel B)
 ACTION=skip  : delete everything of the job
 
 env: ACTION JOB QUERY URL PICK  TG_TOKEN TG_CHAT  YT_URL YT_TOKEN
-     SUPABASE_URL SUPABASE_SERVICE_KEY SUPABASE_BUCKET  GEMINI_KEYS  [YT_COOKIES_FILE]
+     SUPABASE_URL SUPABASE_SERVICE_KEY SUPABASE_BUCKET  GEMINI_KEYS  [AGNES_KEYS safety net]  [YT_COOKIES_FILE]
 """
 import os, re, sys, json, time, base64, random, subprocess, pathlib, glob, urllib.parse
 import requests
@@ -320,19 +320,74 @@ def small_preview(src, dest):
 
 
 # ------------------------------------------------------------------ the reaction man
-# The pictures are made by the image pipeline in n8n (movie factory) and kept in Supabase at clips/man/<face>.png.
-# This script only reads them. neutral.png is required; a missing face falls back to neutral.
+# The pictures are normally made by the image pipeline in n8n (/newclip does it by itself the first time) and kept in Supabase at clips/man/<face>.png.
+# SAFETY NET: if a picture is still missing when you pick a moment, this script makes it itself with the Agnes keys (secret AGNES_KEYS), so a
+# problem in n8n never blocks a video and can be fixed here on GitHub.
+AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
+AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
+MAN = ('close-up head and shoulders portrait of a handsome Black African man in his thirties, short hair, neat trimmed beard, dark navy suit, white shirt, '
+       'plain dark blue studio background, face centered in the frame, looking at the camera, sharp realistic photo, no text')
+FACE_LOOK = {
+    'neutral': 'calm serious expression, mouth closed',
+    'shock': 'extremely shocked, eyes wide open, mouth open in disbelief',
+    'laugh': 'laughing out loud, big smile, eyes squeezed',
+    'angry': 'very angry, frowning eyebrows, clenched jaw',
+    'sad': 'sad and sorry, downturned mouth, worried eyebrows',
+    'confused': 'confused, one eyebrow raised, head tilted slightly',
+    'smirk': 'smug half smile, one eyebrow raised',
+}
+_AG = {'n': 0}
+
+
+def agnes_picture(prompt, dest, ref_urls=None):
+    if not AGNES_KEYS:
+        return None
+    body = {'model': 'agnes-image-2.1-flash', 'prompt': prompt[:1700], 'size': '1K', 'ratio': '16:9'}
+    if ref_urls:
+        body['prompt'] = ('Use the reference picture for the exact same man: same face, skin tone, hair, beard and suit. Only the expression changes. ' + prompt)[:1700]
+        body['extra_body'] = {'image': list(ref_urls), 'response_format': 'b64_json'}
+    else:
+        body['return_base64'] = True
+    for rnd in range(2):
+        for _ in range(len(AGNES_KEYS)):
+            key = AGNES_KEYS[_AG['n'] % len(AGNES_KEYS)]; _AG['n'] += 1
+            try:
+                r = requests.post(AGNES_URL, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}, json=body, timeout=170)
+                if r.status_code != 200:
+                    print('agnes', r.status_code, r.text[:120]); continue
+                d = (r.json().get('data') or [{}])[0]
+                if d.get('b64_json'):
+                    raw = base64.b64decode(re.sub(r'^data:[^,]+,', '', d['b64_json']))
+                elif d.get('url'):
+                    raw = requests.get(d['url'], timeout=90).content
+                else:
+                    continue
+                if len(raw) > 5000:
+                    open(dest, 'wb').write(raw)
+                    return dest
+            except Exception as e:
+                print('agnes try failed', str(e)[:120])
+        time.sleep(8)
+    return None
+
+
 def ensure_faces(needed):
     fd = W / 'faces'; fd.mkdir(exist_ok=True)
     have = {}
     for name in ['neutral'] + [n for n in needed if n != 'neutral']:
+        local = fd / f'{name}.png'
         r = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
         if r.status_code == 200 and len(r.content) > 5000:
-            (fd / f'{name}.png').write_bytes(r.content); have[name] = str(fd / f'{name}.png')
-        elif name == 'neutral':
-            raise RuntimeError('The reaction man pictures are not made yet. In Telegram send /clipfaces (the movie factory makes them once), then try again.')
-        else:
-            print('face missing, using neutral:', name); have[name] = have['neutral']
+            local.write_bytes(r.content); have[name] = str(local); continue
+        # missing: make it here (safety net)
+        print('face missing in Supabase, making it here:', name)
+        ref = [public_url('clips/man/neutral.png')] if name != 'neutral' and 'neutral' in have else None
+        got = agnes_picture(f'{MAN}, {FACE_LOOK[name]}', str(local), ref)
+        if got:
+            sb_put_file(f'clips/man/{name}.png', str(local), 'image/png'); have[name] = str(local); continue
+        if name == 'neutral':
+            raise RuntimeError('The reaction man pictures are not ready and I could not make them (add the GitHub secret AGNES_KEYS, or wait for /newclip to finish making them in Telegram).')
+        print('face unavailable, using neutral:', name); have[name] = have['neutral']
     return have
 
 
