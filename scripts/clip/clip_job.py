@@ -193,6 +193,34 @@ def get_transcript(url, vid):
     return '\n'.join(f'[{t // 60}:{t % 60:02d}] {x}' for t, x in rows)
 
 
+def whisper_transcript(url, vid, minutes):
+    """No subtitles anywhere: listen to the film ourselves (free, on the GitHub machine). Returns the same [m:ss] text as subtitles."""
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:
+        print('faster-whisper missing', str(e)[:150]); return None
+    d = W / 'audio'; d.mkdir(exist_ok=True)
+    for f in glob.glob(str(d / '*')):
+        os.remove(f)
+    rc, out, err = ytdlp(['--no-playlist', '-f', 'worstaudio/bestaudio[abr<=64]/bestaudio', '-o', str(d / 'film.%(ext)s'), url], timeout=1800)
+    fs = glob.glob(str(d / 'film.*'))
+    if not fs:
+        print('audio download failed', explain_ytdlp(err)); return None
+    wav = str(d / 'film.wav')
+    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', fs[0], '-ac', '1', '-ar', '16000', wav], check=True)
+    model = WhisperModel(clean(os.environ.get('WHISPER_MODEL')) or 'base', device='cpu', compute_type='int8')
+    rows, t0 = {}, time.time()
+    segs, _ = model.transcribe(wav, language='en', vad_filter=True, beam_size=1)
+    for sg in segs:
+        k = int(sg.start) - int(sg.start) % 10
+        rows.setdefault(k, []).append(sg.text.strip())
+        if time.time() - t0 > 55 * 60:
+            print('whisper time limit reached at', int(sg.start), 's'); break
+    if len(rows) < 20:
+        return None
+    return '\n'.join(f'[{t // 60}:{t % 60:02d}] {" ".join(x)}' for t, x in sorted(rows.items()))
+
+
 # ------------------------------------------------------------------ gemini
 _GN = {'n': 0}
 
@@ -525,37 +553,51 @@ def ensure_faces(needed):
 # ------------------------------------------------------------------ actions
 def a_find():
     used = (sb_json('clips/used.json') or {}).get('ids', [])
+    candidates = []
     if URL:
-        info = movie_info(URL); url = f'https://www.youtube.com/watch?v={info["id"]}'
+        info = movie_info(URL); candidates = [info]
     else:
         if not QUERY:
             raise RuntimeError('Tell me what film to look for, e.g. /newclip nollywood action revenge')
         tell(f'🔎 Looking for a film: {QUERY}')
         items = search_movies(QUERY)
-        info = pick_movie(items, used)
-        if not info:
+        if not items:
             raise RuntimeError('I found no full-length film for that search. Try other words, or send a YouTube link.')
-        url = f'https://www.youtube.com/watch?v={info["id"]}'
+        fresh = [i for i in items if i['id'] not in used] or items
+        top = sorted(fresh, key=lambda i: -i['views'])[:8]
+        random.shuffle(top)
+        candidates = top[:6]
+    tr, info = None, None
+    for c in candidates:
+        t = get_transcript(f'https://www.youtube.com/watch?v={c["id"]}', c['id'])
+        print('subtitles for', c['title'][:60], '->', bool(t))
+        if t:
+            tr, info = t, c
+            break
+    if not tr:
+        # no film with subtitles: listen to one ourselves (free, but slower)
+        shorter = sorted([c for c in candidates if (c.get('duration') or 0) <= 105 * 60], key=lambda c: -c['views']) or candidates
+        info = shorter[0]
+        mins = int((info.get('duration') or 0) // 60)
+        tell(f'🎧 None of the {len(candidates)} films I checked has subtitles. I will listen to "{info["title"][:60]}" myself ({mins} min). This takes about 20 to 30 minutes.')
+        tr = whisper_transcript(f'https://www.youtube.com/watch?v={info["id"]}', info['id'], mins)
+        if not tr:
+            raise RuntimeError('This film has no subtitles and I could not transcribe it. Send another search or a YouTube link.')
+    url = f'https://www.youtube.com/watch?v={info["id"]}'
     total = info.get('duration') or 0
-    tell(f'🎬 Film: {info["title"]} ({info["channel"]}, {int(total // 60)} min). Reading it to find the 3 best moments...')
-
     vid = info['id']
-    tr = get_transcript(url, vid)
-    if tr:
-        parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT:\n{tr[:350000]}'}]
-    else:
-        tell('ℹ️ This film has no readable subtitles, so I let Gemini watch it directly.')
-        parts = [{'file_data': {'file_uri': url}}, {'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes). Watch it and find the moments.'}]
+    tell(f'🎬 Film: {info["title"]} ({info["channel"]}, {int(total // 60)} min). Reading it to find the 3 best moments...')
+    parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT:\n{tr[:350000]}'}]
     try:
         raw = gemini(parts, MOMENT_SYSTEM)
     except Exception as ge:
-        if not (tr and GROQ_KEYS):
+        if not GROQ_KEYS:
             raise
         tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
         raw = groq(f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
     moments = clean_moments(raw, total)
     if len(moments) < 1:
-        raise RuntimeError('Gemini did not give usable moments. Try again or send another link.')
+        raise RuntimeError('The AI did not give usable moments. Try again or send another link.')
 
     job = {'id': JOB, 'url': url, 'movie': info, 'moments': moments, 'time': int(time.time())}
     sb_put_json(f'clips/{JOB}/job.json', job)
