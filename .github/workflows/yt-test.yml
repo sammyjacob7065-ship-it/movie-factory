@@ -1,0 +1,45 @@
+name: YT download test
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'A YouTube movie link to try'
+        required: true
+        default: ''
+        type: string
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tools
+        run: |
+          pip install --quiet -U yt-dlp
+          command -v ffmpeg >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y --no-install-recommends ffmpeg; }
+          yt-dlp --version
+      - name: 1) Can it SEARCH YouTube?
+        continue-on-error: true
+        run: |
+          yt-dlp --flat-playlist --print "%(title)s | %(channel)s | %(duration_string)s | %(view_count)s views" "ytsearch5:nollywood action movie full" 2>&1 | head -12
+      - name: 2) Can it read the movie page (title, length)?
+        continue-on-error: true
+        run: |
+          yt-dlp --no-playlist --skip-download --print "%(title)s | %(channel)s | %(duration_string)s" "${{ inputs.url }}" 2>&1 | tail -5
+      - name: 3) Can it download a 30 second piece?
+        continue-on-error: true
+        run: |
+          mkdir -p out
+          yt-dlp --no-playlist --download-sections "*00:01:00-00:01:30" -f "bv*[height<=720]+ba/b[height<=720]" --merge-output-format mp4 -o "out/piece.%(ext)s" "${{ inputs.url }}" 2>&1 | tail -12
+          ls -la out || true
+      - name: 4) Try again with another YouTube mode
+        continue-on-error: true
+        run: |
+          rm -rf out2; mkdir -p out2
+          yt-dlp --no-playlist --extractor-args "youtube:player_client=tv,web_safari" --download-sections "*00:01:00-00:01:30" -f "bv*[height<=720]+ba/b[height<=720]" --merge-output-format mp4 -o "out2/piece.%(ext)s" "${{ inputs.url }}" 2>&1 | tail -12
+          ls -la out2 || true
+      - name: RESULT
+        run: |
+          if ls out/piece.* >/dev/null 2>&1 || ls out2/piece.* >/dev/null 2>&1; then echo "RESULT: DOWNLOAD WORKS"; else echo "RESULT: DOWNLOAD BLOCKED (copy the lines above and send them to Claude)"; fi
