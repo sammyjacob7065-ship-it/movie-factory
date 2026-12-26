@@ -5,6 +5,7 @@ ACTION=find  : search a movie (or use a given link), pick the 3 best 2-3 minute 
 ACTION=make  : the picked moment + reaction faces (made by n8n) -> 9:16 video -> Telegram with Post / Skip buttons
 ACTION=post  : the saved video goes to YouTube (channel B)
 ACTION=skip  : delete everything of the job
+ACTION=faces : (run by hand) make the missing reaction man pictures here on GitHub and report what Agnes answered
 
 env: ACTION JOB QUERY URL PICK  TG_TOKEN TG_CHAT  YT_URL YT_TOKEN
      SUPABASE_URL SUPABASE_SERVICE_KEY SUPABASE_BUCKET  GEMINI_KEYS  [GROQ_KEYS backup AI, AGNES_KEYS faces safety net]  [YT_COOKIES_FILE]
@@ -114,9 +115,8 @@ def explain_ytdlp(err):
     if "confirm you" in e and 'bot' in e:
         return ('YouTube says "Sign in to confirm you are not a bot". The cookies have expired. Log in again to the throw-away Google account in a Firefox private window, '
                 'export the cookies (cookies.txt add-on, ALL) and replace the GitHub secret YT_COOKIES.')
-    if 'Video unavailable' in e or 'Private video' in e:
-        return 'That video is unavailable or private.'
-    return e.strip()[-400:]
+    lines = [ln.strip() for ln in e.splitlines() if 'ERROR' in ln] or [ln.strip() for ln in e.splitlines() if ln.strip()]
+    return (' | '.join(lines[-3:]) or 'no error text')[-450:]
 
 
 def video_id(url):
@@ -333,20 +333,29 @@ def clean_moments(raw, total):
 
 # ------------------------------------------------------------------ download
 def cut_section(url, start, end, dest, height=720):
-    """download only start..end of the movie"""
-    for f in glob.glob(dest + '.*'):
-        os.remove(f)
+    """download only start..end of the movie. Tries the wanted quality first, then lower ones, and remembers what it got."""
     sec = f'*{int(start)}-{int(end)}'
-    base = ['--no-playlist', '--download-sections', sec, '--force-keyframes-at-cuts', '--merge-output-format', 'mp4',
-            '-f', f'bv*[height<={height}][ext=mp4]+ba[ext=m4a]/b[height<={height}]/b', '-o', dest + '.%(ext)s', url]
-    rc, out, err = ytdlp(base, timeout=1500)
-    fs = [f for f in glob.glob(dest + '.*') if not f.endswith('.part')]
-    if rc != 0 or not fs:
-        rc, out, err = ytdlp(['--extractor-args', 'youtube:player_client=tv,web_safari'] + base, timeout=1500)
+    ladder = []
+    for h in (height, 480, 360):
+        if h <= height and h not in ladder:
+            ladder.append(h)
+    errs = []
+    for h in ladder:
+        for f in glob.glob(dest + '.*'):
+            os.remove(f)
+        fmt = f'bv*[height<={h}]+ba/b[height<={h}]/b[height<={h}]' if h > 360 else f'bv*[height<={h}]+ba/b[height<={h}]/best[height<={h}]/best'
+        rc, out, err = ytdlp(['--no-playlist', '--download-sections', sec, '--force-keyframes-at-cuts', '--merge-output-format', 'mp4',
+                              '-f', fmt, '-o', dest + '.%(ext)s', url], timeout=1500)
         fs = [f for f in glob.glob(dest + '.*') if not f.endswith('.part')]
-    if not fs:
-        raise RuntimeError('Could not download the clip: ' + explain_ytdlp(err))
-    return fs[0]
+        print(f'cut {sec} at <= {h}p: rc={rc} files={fs}\n{(err or "")[-600:]}')
+        if fs and rc == 0:
+            cut_section.got = h
+            return fs[0]
+        errs.append(f'{h}p: {explain_ytdlp(err)}')
+    raise RuntimeError('Could not download the clip. ' + ' || '.join(errs)[-700:])
+
+
+cut_section.got = None
 
 
 def small_preview(src, dest):
@@ -380,34 +389,51 @@ _AG = {'n': 0}
 
 def agnes_picture(prompt, dest, ref_urls=None):
     if not AGNES_KEYS:
+        agnes_picture.last_error = 'no AGNES_KEYS'
         return None
-    body = {'model': 'agnes-image-2.1-flash', 'prompt': prompt[:1700], 'size': '1K', 'ratio': '16:9'}
-    if ref_urls:
-        body['prompt'] = ('Use the reference picture for the exact same man: same face, skin tone, hair, beard and suit. Only the expression changes. ' + prompt)[:1700]
-        body['extra_body'] = {'image': list(ref_urls), 'response_format': 'b64_json'}
-    else:
-        body['return_base64'] = True
-    for rnd in range(2):
-        for _ in range(len(AGNES_KEYS)):
-            key = AGNES_KEYS[_AG['n'] % len(AGNES_KEYS)]; _AG['n'] += 1
-            try:
-                r = requests.post(AGNES_URL, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}, json=body, timeout=170)
-                if r.status_code != 200:
-                    print('agnes', r.status_code, r.text[:120]); continue
-                d = (r.json().get('data') or [{}])[0]
-                if d.get('b64_json'):
-                    raw = base64.b64decode(re.sub(r'^data:[^,]+,', '', d['b64_json']))
-                elif d.get('url'):
-                    raw = requests.get(d['url'], timeout=90).content
-                else:
-                    continue
-                if len(raw) > 5000:
-                    open(dest, 'wb').write(raw)
-                    return dest
-            except Exception as e:
-                print('agnes try failed', str(e)[:120])
-        time.sleep(8)
+    agnes_picture.last_error = ''
+    variants = [list(ref_urls)] if ref_urls else [None]
+    if ref_urls:   # second variant: send the reference picture itself (data link) in case Agnes cannot fetch the web link
+        try:
+            rr = requests.get(ref_urls[0], timeout=60)
+            if rr.status_code == 200:
+                variants.append(['data:image/png;base64,' + base64.b64encode(rr.content).decode()])
+        except Exception as e:
+            print('could not read reference', e)
+    for refs in variants:
+        body = {'model': 'agnes-image-2.1-flash', 'prompt': prompt[:1700], 'size': '1K', 'ratio': '16:9'}
+        if refs:
+            body['prompt'] = ('Use the reference picture for the exact same man: same face, skin tone, hair, beard and suit. Only the expression changes. ' + prompt)[:1700]
+            body['extra_body'] = {'image': refs, 'response_format': 'b64_json'}
+        else:
+            body['return_base64'] = True
+        for rnd in range(1 if (len(variants) > 1 and refs is variants[0]) else 2):
+            for _ in range(len(AGNES_KEYS)):
+                key = AGNES_KEYS[_AG['n'] % len(AGNES_KEYS)]; _AG['n'] += 1
+                try:
+                    r = requests.post(AGNES_URL, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}, json=body, timeout=170)
+                    if r.status_code != 200:
+                        agnes_picture.last_error = f'HTTP {r.status_code}: ' + re.sub(r'[A-Za-z0-9_\-]{30,}', '…', r.text)[:260]
+                        print('agnes', agnes_picture.last_error); continue
+                    d = (r.json().get('data') or [{}])[0]
+                    if d.get('b64_json'):
+                        raw = base64.b64decode(re.sub(r'^data:[^,]+,', '', d['b64_json']))
+                    elif d.get('url'):
+                        raw = requests.get(d['url'], timeout=90).content
+                    else:
+                        agnes_picture.last_error = 'answer without a picture: ' + re.sub(r'[A-Za-z0-9_\-]{30,}', '…', r.text)[:260]
+                        print('agnes', agnes_picture.last_error); continue
+                    if len(raw) > 5000:
+                        open(dest, 'wb').write(raw)
+                        return dest
+                    agnes_picture.last_error = f'tiny picture ({len(raw)} bytes)'
+                except Exception as e:
+                    agnes_picture.last_error = str(e)[:200]; print('agnes try failed', agnes_picture.last_error)
+            time.sleep(8)
     return None
+
+
+agnes_picture.last_error = ''
 
 
 def ensure_faces(needed):
@@ -426,7 +452,8 @@ def ensure_faces(needed):
             sb_put_file(f'clips/man/{name}.png', str(local), 'image/png'); have[name] = str(local); continue
         if name == 'neutral':
             raise RuntimeError('The reaction man pictures are not ready and I could not make them (add the GitHub secret AGNES_KEYS, or wait for /newclip to finish making them in Telegram).')
-        print('face unavailable, using neutral:', name); have[name] = have['neutral']
+        print('face unavailable, using neutral:', name, '|', agnes_picture.last_error); have[name] = have['neutral']
+        tell(f'⚠️ Could not make the "{name}" face, using the neutral one. Agnes said: {agnes_picture.last_error}')
     return have
 
 
@@ -491,8 +518,10 @@ def a_make():
         raise RuntimeError('Pick 1, 2 or 3.')
     m = job['moments'][PICK - 1]
     tell(f'🛠 Making moment {PICK}: {m["title"]}')
-    movie = cut_section(job['url'], m['start'], m['end'], str(W / 'movie'), height=720)
     faces = ensure_faces(sorted({b['face'] for b in m['beats']}))
+    movie = cut_section(job['url'], m['start'], m['end'], str(W / 'movie'), height=720)
+    if cut_section.got and cut_section.got < 720:
+        tell(f'ℹ️ YouTube only gave me {cut_section.got}p for this clip, so the picture will be a bit soft.')
     plan = {'movie': os.path.abspath(movie), 'faces': {k: os.path.abspath(v) for k, v in faces.items()}, 'title': m['title'],
             'captions': m['captions'], 'beats': m['beats'], 'fill': 'crop'}
     pj = W / 'plan.json'; pj.write_text(json.dumps(plan))
@@ -527,6 +556,36 @@ def a_post():
         raise SystemExit(1)
 
 
+def a_faces():
+    """run by hand from GitHub (action = faces): makes the missing reaction man pictures and says exactly what Agnes answered"""
+    if not AGNES_KEYS:
+        raise RuntimeError('No AGNES_KEYS secret on GitHub.')
+    need = list(FACE_LOOK)
+    if os.environ.get('REDO'):
+        pass
+    fd = W / 'faces'; fd.mkdir(exist_ok=True)
+    made, failed = [], []
+    for name in need:
+        ok = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
+        if ok.status_code == 200 and len(ok.content) > 5000:
+            continue
+        local = fd / f'{name}.png'
+        ref = [public_url('clips/man/neutral.png')] if name != 'neutral' else None
+        got = agnes_picture(f'{MAN}, {FACE_LOOK[name]}', str(local), ref)
+        if got:
+            sb_put_file(f'clips/man/{name}.png', str(local), 'image/png'); made.append(name)
+        else:
+            failed.append(name)
+            if name == 'neutral':
+                break
+    msg = ('🎨 Faces made on GitHub: ' + (', '.join(made) or 'none') + '.')
+    if failed:
+        msg += '\n⚠️ Failed: ' + ', '.join(failed) + '.\nAgnes said: ' + (agnes_picture.last_error or 'nothing')
+    else:
+        msg += ' All 7 are ready.'
+    tell(msg)
+
+
 def a_skip():
     sb_delete([f'clips/{JOB}/job.json', f'clips/{JOB}/final.mp4'])
     tell('🗑 Skipped. Send /newclip for another one.')
@@ -534,7 +593,7 @@ def a_skip():
 
 if __name__ == '__main__':
     try:
-        {'find': a_find, 'make': a_make, 'post': a_post, 'skip': a_skip}[ACTION]()
+        {'find': a_find, 'make': a_make, 'post': a_post, 'skip': a_skip, 'faces': a_faces}[ACTION]()
     except SystemExit:
         raise
     except Exception as e:
