@@ -441,6 +441,18 @@ def agnes_picture(prompt, dest, ref_urls=None):
 agnes_picture.last_error = ''
 
 
+def repair_bytes(content):
+    """n8n's save can store a picture as JSON text: {"type":"Buffer","data":[137,80,...]}. Turn that back into the real picture bytes."""
+    try:
+        if content[:1] == b'{' and b'"Buffer"' in content[:60]:
+            j = json.loads(content.decode('utf-8'))
+            if isinstance(j, dict) and isinstance(j.get('data'), list):
+                return bytes(j['data'])
+    except Exception as e:
+        print('repair failed', str(e)[:150])
+    return content
+
+
 def normalize_reference():
     """Agnes must be able to download the neutral picture. Re-save it as a proper PNG with the right content-type
     (the n8n save can leave a wrong type) and print what the public link serves."""
@@ -452,7 +464,10 @@ def normalize_reference():
             return False
         from PIL import Image
         import io
-        im = Image.open(io.BytesIO(h.content)).convert('RGB')
+        fixed = repair_bytes(h.content)
+        if fixed is not h.content:
+            print('neutral picture was saved as JSON text by n8n; recovered', len(fixed), 'picture bytes')
+        im = Image.open(io.BytesIO(fixed)).convert('RGB')
         if im.width > 1280:
             im = im.resize((1280, int(im.height * 1280 / im.width)))
         buf = io.BytesIO(); im.save(buf, 'PNG', optimize=True)
@@ -465,6 +480,25 @@ def normalize_reference():
         return False
 
 
+def fetch_face(name):
+    """the face picture bytes from Supabase (repairing a JSON-text save and fixing it in Supabase), or None"""
+    r = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
+    if r.status_code != 200 or len(r.content) < 5000:
+        return None
+    data = repair_bytes(r.content)
+    if data is not r.content:
+        try:
+            from PIL import Image
+            import io
+            im = Image.open(io.BytesIO(data)).convert('RGB')
+            buf = io.BytesIO(); im.save(buf, 'PNG', optimize=True); data = buf.getvalue()
+            sb_put(f'clips/man/{name}.png', data, 'image/png')
+            print('repaired face in Supabase:', name)
+        except Exception as e:
+            print('face repair failed', name, str(e)[:150]); return None
+    return data
+
+
 def ensure_faces(needed):
     fd = W / 'faces'; fd.mkdir(exist_ok=True)
     have = {}
@@ -472,9 +506,9 @@ def ensure_faces(needed):
         pass
     for name in ['neutral'] + [n for n in needed if n != 'neutral']:
         local = fd / f'{name}.png'
-        r = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
-        if r.status_code == 200 and len(r.content) > 5000:
-            local.write_bytes(r.content); have[name] = str(local); continue
+        data = fetch_face(name)
+        if data:
+            local.write_bytes(data); have[name] = str(local); continue
         # missing: make it here (safety net)
         print('face missing in Supabase, making it here:', name)
         ref = [public_url('clips/man/neutral.png')] if name != 'neutral' and 'neutral' in have else None
@@ -598,8 +632,7 @@ def a_faces():
     made, failed = [], []
     normalize_reference()
     for name in need:
-        ok = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
-        if ok.status_code == 200 and len(ok.content) > 5000:
+        if fetch_face(name):
             continue
         local = fd / f'{name}.png'
         ref = [public_url('clips/man/neutral.png')] if name != 'neutral' else None
