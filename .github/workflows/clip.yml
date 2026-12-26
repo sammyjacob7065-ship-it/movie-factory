@@ -84,5 +84,6 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           SUPABASE_BUCKET: ${{ secrets.SUPABASE_BUCKET }}
           GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}
+          AGNES_KEYS: ${{ secrets.AGNES_KEYS }}
           YT_COOKIES_FILE: ${{ runner.temp }}/cookies.txt
         run: python scripts/clip/clip_job.py
