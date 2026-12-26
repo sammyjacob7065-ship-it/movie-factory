@@ -393,11 +393,13 @@ def agnes_picture(prompt, dest, ref_urls=None):
         return None
     agnes_picture.last_error = ''
     variants = [list(ref_urls)] if ref_urls else [None]
-    if ref_urls:   # second variant: send the reference picture itself (data link) in case Agnes cannot fetch the web link
+    if ref_urls:   # more ways to hand over the reference picture, in case Agnes cannot fetch the web link
         try:
             rr = requests.get(ref_urls[0], timeout=60)
             if rr.status_code == 200:
-                variants.append(['data:image/png;base64,' + base64.b64encode(rr.content).decode()])
+                b64 = base64.b64encode(rr.content).decode()
+                variants.append([b64])                                  # plain base64
+                variants.append(['data:image/png;base64,' + b64])       # data link
         except Exception as e:
             print('could not read reference', e)
     for refs in variants:
@@ -407,14 +409,17 @@ def agnes_picture(prompt, dest, ref_urls=None):
             body['extra_body'] = {'image': refs, 'response_format': 'b64_json'}
         else:
             body['return_base64'] = True
-        for rnd in range(1 if (len(variants) > 1 and refs is variants[0]) else 2):
+        for rnd in range(1 if (len(variants) > 1 and refs is not variants[-1]) else 2):
             for _ in range(len(AGNES_KEYS)):
                 key = AGNES_KEYS[_AG['n'] % len(AGNES_KEYS)]; _AG['n'] += 1
                 try:
                     r = requests.post(AGNES_URL, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}, json=body, timeout=170)
                     if r.status_code != 200:
                         agnes_picture.last_error = f'HTTP {r.status_code}: ' + re.sub(r'[A-Za-z0-9_\-]{30,}', '…', r.text)[:260]
-                        print('agnes', agnes_picture.last_error); continue
+                        print('agnes', agnes_picture.last_error)
+                        if r.status_code == 400 and refs is not variants[-1]:
+                            break   # a bad request will not change with another key: try the next way of sending the picture
+                        continue
                     d = (r.json().get('data') or [{}])[0]
                     if d.get('b64_json'):
                         raw = base64.b64decode(re.sub(r'^data:[^,]+,', '', d['b64_json']))
@@ -436,9 +441,35 @@ def agnes_picture(prompt, dest, ref_urls=None):
 agnes_picture.last_error = ''
 
 
+def normalize_reference():
+    """Agnes must be able to download the neutral picture. Re-save it as a proper PNG with the right content-type
+    (the n8n save can leave a wrong type) and print what the public link serves."""
+    url = public_url('clips/man/neutral.png')
+    try:
+        h = requests.get(url, timeout=60)
+        print('neutral link BEFORE:', h.status_code, h.headers.get('content-type'), len(h.content), 'bytes, starts', h.content[:8])
+        if h.status_code != 200 or len(h.content) < 5000:
+            return False
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(h.content)).convert('RGB')
+        if im.width > 1280:
+            im = im.resize((1280, int(im.height * 1280 / im.width)))
+        buf = io.BytesIO(); im.save(buf, 'PNG', optimize=True)
+        sb_put('clips/man/neutral.png', buf.getvalue(), 'image/png')
+        h2 = requests.get(url + '?r=' + str(int(time.time())), timeout=60)
+        print('neutral link AFTER:', h2.status_code, h2.headers.get('content-type'), len(h2.content), 'bytes')
+        return True
+    except Exception as e:
+        print('normalize failed', str(e)[:200])
+        return False
+
+
 def ensure_faces(needed):
     fd = W / 'faces'; fd.mkdir(exist_ok=True)
     have = {}
+    if len(needed) > 1 or 'neutral' not in needed:
+        pass
     for name in ['neutral'] + [n for n in needed if n != 'neutral']:
         local = fd / f'{name}.png'
         r = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
@@ -565,6 +596,7 @@ def a_faces():
         pass
     fd = W / 'faces'; fd.mkdir(exist_ok=True)
     made, failed = [], []
+    normalize_reference()
     for name in need:
         ok = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
         if ok.status_code == 200 and len(ok.content) > 5000:
