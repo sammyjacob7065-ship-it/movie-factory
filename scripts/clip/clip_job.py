@@ -7,7 +7,7 @@ ACTION=post  : the saved video goes to YouTube (channel B)
 ACTION=skip  : delete everything of the job
 
 env: ACTION JOB QUERY URL PICK  TG_TOKEN TG_CHAT  YT_URL YT_TOKEN
-     SUPABASE_URL SUPABASE_SERVICE_KEY SUPABASE_BUCKET  GEMINI_KEYS  [AGNES_KEYS safety net]  [YT_COOKIES_FILE]
+     SUPABASE_URL SUPABASE_SERVICE_KEY SUPABASE_BUCKET  GEMINI_KEYS  [GROQ_KEYS backup AI, AGNES_KEYS faces safety net]  [YT_COOKIES_FILE]
 """
 import os, re, sys, json, time, base64, random, subprocess, pathlib, glob, urllib.parse
 import requests
@@ -229,6 +229,43 @@ def extract_json(txt):
         return json.loads(m.group(1))
 
 
+_GQ = {'n': 0}
+
+
+def shrink_transcript(tr, max_chars=22000):
+    """Groq's free plan takes less text per minute, so keep a spread of the whole film: first part of every line, evenly sampled"""
+    lines = tr.splitlines()
+    if len(tr) <= max_chars:
+        return tr
+    per = max(40, max_chars // max(1, len(lines)))
+    out = [ln[:per] for ln in lines]
+    txt = '\n'.join(out)
+    while len(txt) > max_chars and len(out) > 50:
+        out = out[::2]; txt = '\n'.join(out)
+    return txt
+
+
+def groq(user_text, system, temp=0.6):
+    if not GROQ_KEYS:
+        raise RuntimeError('No GROQ_KEYS secret (fallback AI).')
+    body = {'model': GROQ_MODEL, 'temperature': temp, 'max_tokens': 6000, 'response_format': {'type': 'json_object'},
+            'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_text}]}
+    last = ''
+    for rnd in range(3):
+        for _ in range(len(GROQ_KEYS)):
+            key = GROQ_KEYS[_GQ['n'] % len(GROQ_KEYS)]; _GQ['n'] += 1
+            try:
+                r = requests.post('https://api.groq.com/openai/v1/chat/completions', headers={'Authorization': 'Bearer ' + key}, json=body, timeout=180)
+                if r.status_code == 200:
+                    return extract_json(r.json()['choices'][0]['message']['content'])
+                last = f'{r.status_code} {r.text[:150]}'; print('groq', last)
+            except Exception as e:
+                last = str(e)[:150]; print('groq try failed', last)
+            time.sleep(2)
+        time.sleep(8 * (rnd + 1))
+    raise RuntimeError('Groq did not answer: ' + last)
+
+
 MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real Nollywood / African movie clip with a silent man in a suit reacting on top.
 You are given a movie (transcript with [minutes:seconds] times, or the video itself). Find the 3 BEST moments for the clip.
 A moment is ONE continuous scene of {MIN_LEN} to {MAX_LEN} seconds with a clear start and a strong payoff: a shock, a fight, a betrayal, a reveal, a slap, a confession, a twist.
@@ -323,6 +360,8 @@ def small_preview(src, dest):
 # The pictures are normally made by the image pipeline in n8n (/newclip does it by itself the first time) and kept in Supabase at clips/man/<face>.png.
 # SAFETY NET: if a picture is still missing when you pick a moment, this script makes it itself with the Agnes keys (secret AGNES_KEYS), so a
 # problem in n8n never blocks a video and can be fixed here on GitHub.
+GROQ_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('GROQ_KEYS', '')) if k]
+GROQ_MODEL = clean(os.environ.get('GROQ_MODEL')) or 'llama-3.3-70b-versatile'
 AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
 AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
 MAN = ('close-up head and shoulders portrait of a handsome Black African man in his thirties, short hair, neat trimmed beard, dark navy suit, white shirt, '
@@ -415,7 +454,13 @@ def a_find():
     else:
         tell('ℹ️ This film has no readable subtitles, so I let Gemini watch it directly.')
         parts = [{'file_data': {'file_uri': url}}, {'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes). Watch it and find the moments.'}]
-    raw = gemini(parts, MOMENT_SYSTEM)
+    try:
+        raw = gemini(parts, MOMENT_SYSTEM)
+    except Exception as ge:
+        if not (tr and GROQ_KEYS):
+            raise
+        tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
+        raw = groq(f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
     moments = clean_moments(raw, total)
     if len(moments) < 1:
         raise RuntimeError('Gemini did not give usable moments. Try again or send another link.')
