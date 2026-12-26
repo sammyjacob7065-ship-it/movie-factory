@@ -10,36 +10,43 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    env:
+      URL: ${{ inputs.url }}
+      YT_COOKIES: ${{ secrets.YT_COOKIES }}
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Install tools
         run: |
-          pip install --quiet -U yt-dlp
-          command -v ffmpeg >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y --no-install-recommends ffmpeg; }
+          pip install -q -U "yt-dlp[default]"
+          curl -fsSL https://deno.land/install.sh | sh >/dev/null 2>&1 || true
+          echo "$HOME/.deno/bin" >> $GITHUB_PATH
+          sudo apt-get install -y -qq ffmpeg >/dev/null
           yt-dlp --version
-      - name: 1) Can it SEARCH YouTube?
+      - name: A) YouTube without cookies
         continue-on-error: true
         run: |
-          yt-dlp --flat-playlist --print "%(title)s | %(channel)s | %(duration_string)s | %(view_count)s views" "ytsearch5:nollywood action movie full" 2>&1 | head -12
-      - name: 2) Can it read the movie page (title, length)?
+          mkdir -p outA
+          yt-dlp --no-playlist --download-sections "*00:01:00-00:01:30" -f "best[height<=720]/best" -o "outA/piece.%(ext)s" "$URL" 2>&1 | tail -8
+      - name: B) YouTube WITH cookies (only if secret YT_COOKIES exists)
         continue-on-error: true
         run: |
-          yt-dlp --no-playlist --skip-download --print "%(title)s | %(channel)s | %(duration_string)s" "${{ inputs.url }}" 2>&1 | tail -5
-      - name: 3) Can it download a 30 second piece?
+          if [ -z "$YT_COOKIES" ]; then echo "No YT_COOKIES secret yet - skipped"; exit 0; fi
+          printf '%s\n' "$YT_COOKIES" > cookies.txt
+          echo "cookie lines: $(wc -l < cookies.txt)"
+          mkdir -p outB
+          yt-dlp --cookies cookies.txt --no-playlist --download-sections "*00:01:00-00:01:30" -f "best[height<=720]/best" -o "outB/piece.%(ext)s" "$URL" 2>&1 | tail -8
+      - name: C) Dailymotion search + download
         continue-on-error: true
         run: |
-          mkdir -p out
-          yt-dlp --no-playlist --download-sections "*00:01:00-00:01:30" -f "bv*[height<=720]+ba/b[height<=720]" --merge-output-format mp4 -o "out/piece.%(ext)s" "${{ inputs.url }}" 2>&1 | tail -12
-          ls -la out || true
-      - name: 4) Try again with another YouTube mode
-        continue-on-error: true
-        run: |
-          rm -rf out2; mkdir -p out2
-          yt-dlp --no-playlist --extractor-args "youtube:player_client=tv,web_safari" --download-sections "*00:01:00-00:01:30" -f "bv*[height<=720]+ba/b[height<=720]" --merge-output-format mp4 -o "out2/piece.%(ext)s" "${{ inputs.url }}" 2>&1 | tail -12
-          ls -la out2 || true
+          mkdir -p outC
+          yt-dlp --flat-playlist --print "%(title)s | %(webpage_url)s" "dailymotionsearch5:nollywood full movie" 2>&1 | tail -6
+          U=$(yt-dlp --flat-playlist --print "%(webpage_url)s" "https://www.dailymotion.com/search/nollywood%20action%20movie/videos" --playlist-items 1 2>/dev/null | head -1)
+          echo "trying: $U"
+          [ -n "$U" ] && yt-dlp --no-playlist --download-sections "*00:01:00-00:01:30" -o "outC/piece.%(ext)s" "$U" 2>&1 | tail -6
       - name: RESULT
         run: |
-          if ls out/piece.* >/dev/null 2>&1 || ls out2/piece.* >/dev/null 2>&1; then echo "RESULT: DOWNLOAD WORKS"; else echo "RESULT: DOWNLOAD BLOCKED (copy the lines above and send them to Claude)"; fi
+          for x in A B C; do
+            if ls out$x/piece.* >/dev/null 2>&1; then echo "RESULT $x: WORKS"; else echo "RESULT $x: blocked or skipped"; fi
+          done
