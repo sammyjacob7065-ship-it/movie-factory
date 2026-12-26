@@ -1,1 +1,495 @@
-h
+#!/usr/bin/env python3
+"""/newclip lane for channel B (reaction + movie clip Shorts).
+
+ACTION=find  : search a movie (or use a given link), pick the 3 best 2-3 minute moments, send 3 previews to Telegram with buttons 1/2/3
+ACTION=make  : the picked moment -> reaction faces -> 9:16 video -> Telegram with Post / Skip buttons
+ACTION=post  : the saved video goes to YouTube (channel B)
+ACTION=skip  : delete everything of the job
+
+env: ACTION JOB QUERY URL PICK  TG_TOKEN TG_CHAT  YT_URL YT_TOKEN
+     SUPABASE_URL SUPABASE_SERVICE_KEY SUPABASE_BUCKET  AGNES_KEYS GEMINI_KEYS  [YT_COOKIES_FILE]
+"""
+import os, re, sys, json, time, base64, random, subprocess, pathlib, glob, urllib.parse
+import requests
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def clean(v):
+    return (v or '').strip().strip('"').strip("'")
+
+
+ACTION = clean(os.environ.get('ACTION')) or 'find'
+JOB = clean(os.environ.get('JOB')) or ('c' + str(int(time.time())))
+QUERY = (os.environ.get('QUERY') or '').strip()
+URL = clean(os.environ.get('URL'))
+PICK = int(clean(os.environ.get('PICK')) or 1)
+TG_TOKEN = clean(os.environ.get('TG_TOKEN')); TG_CHAT = clean(os.environ.get('TG_CHAT'))
+TG_API = (os.environ.get('TG_API') or 'https://api.telegram.org').rstrip('/')
+YT_URL = clean(os.environ.get('YT_URL')); YT_TOKEN = clean(os.environ.get('YT_TOKEN'))
+YT_PRIVACY = clean(os.environ.get('YT_PRIVACY')) or 'public'
+SB_URL = clean(os.environ.get('SUPABASE_URL')).rstrip('/'); SB_KEY = clean(os.environ.get('SUPABASE_SERVICE_KEY'))
+BUCKET = clean(os.environ.get('SUPABASE_BUCKET')) or 'betrayer-assets'
+HDR = {'Authorization': 'Bearer ' + SB_KEY, 'apikey': SB_KEY}
+COOKIES = clean(os.environ.get('YT_COOKIES_FILE'))
+GEMINI_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('GEMINI_KEYS', '')) if k]
+GEMINI_MODEL = clean(os.environ.get('GEMINI_MODEL')) or 'gemini-3.8-flash'
+AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
+AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
+
+W = pathlib.Path(os.environ.get('WORKDIR') or 'clipwork'); W.mkdir(exist_ok=True)
+FACES = ['neutral', 'shock', 'laugh', 'angry', 'sad', 'confused', 'smirk']
+MOVES = ['none', 'punch', 'shake', 'pulse']
+MIN_LEN, MAX_LEN = 110, 180          # seconds per moment (about 2 to 3 minutes)
+
+
+# ------------------------------------------------------------------ telegram
+def tell(msg, buttons=None):
+    print('TG:', msg)
+    if not (TG_TOKEN and TG_CHAT):
+        return
+    body = {'chat_id': TG_CHAT, 'text': msg[:3800]}
+    if buttons:
+        body['reply_markup'] = {'inline_keyboard': buttons}
+    try:
+        requests.post(f'{TG_API}/bot{TG_TOKEN}/sendMessage', json=body, timeout=20)
+    except Exception as e:
+        print('telegram failed', e)
+
+
+def send_video(path, caption, buttons=None):
+    if not (TG_TOKEN and TG_CHAT):
+        return False
+    data = {'chat_id': TG_CHAT, 'caption': caption[:1000], 'supports_streaming': 'true'}
+    if buttons:
+        data['reply_markup'] = json.dumps({'inline_keyboard': buttons})
+    with open(path, 'rb') as f:
+        r = requests.post(f'{TG_API}/bot{TG_TOKEN}/sendVideo', data=data, files={'video': f}, timeout=300)
+    print('sendVideo', r.status_code, r.text[:150])
+    return r.status_code == 200
+
+
+# ------------------------------------------------------------------ supabase
+def sb_put(path, data, ctype):
+    r = requests.post(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers={**HDR, 'Content-Type': ctype, 'x-upsert': 'true'}, data=data, timeout=300)
+    if r.status_code >= 300:
+        raise RuntimeError(f'Supabase upload failed ({r.status_code}): {r.text[:200]}')
+
+
+def sb_put_file(path, local, ctype):
+    with open(local, 'rb') as f:
+        sb_put(path, f, ctype)
+
+
+def sb_json(path):
+    try:
+        r = requests.get(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers=HDR, timeout=60)
+        return r.json() if r.status_code == 200 else None
+    except Exception:
+        return None
+
+
+def sb_put_json(path, obj):
+    sb_put(path, json.dumps(obj).encode(), 'application/json')
+
+
+def sb_delete(paths):
+    try:
+        requests.delete(f'{SB_URL}/storage/v1/object/{BUCKET}', headers={**HDR, 'Content-Type': 'application/json'}, json={'prefixes': paths}, timeout=60)
+    except Exception as e:
+        print('cleanup failed', e)
+
+
+def public_url(path):
+    return f'{SB_URL}/storage/v1/object/public/{BUCKET}/{path}'
+
+
+# ------------------------------------------------------------------ yt-dlp
+def ytdlp(args, timeout=900):
+    cmd = ['yt-dlp', '--no-warnings'] + (['--cookies', COOKIES] if COOKIES and os.path.exists(COOKIES) else []) + args
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return r.returncode, (r.stdout or ''), (r.stderr or '')
+
+
+def explain_ytdlp(err):
+    e = err or ''
+    if "confirm you" in e and 'bot' in e:
+        return ('YouTube says "Sign in to confirm you are not a bot". The cookies have expired. Log in again to the throw-away Google account in a Firefox private window, '
+                'export the cookies (cookies.txt add-on, ALL) and replace the GitHub secret YT_COOKIES.')
+    if 'Video unavailable' in e or 'Private video' in e:
+        return 'That video is unavailable or private.'
+    return e.strip()[-400:]
+
+
+def video_id(url):
+    m = re.search(r'(?:v=|youtu\.be/|shorts/|embed/)([\w-]{11})', url)
+    return m.group(1) if m else None
+
+
+def search_movies(query):
+    q = f'ytsearch15:{query} full movie'
+    rc, out, err = ytdlp(['--flat-playlist', '--print', '%(id)s\t%(duration)s\t%(view_count)s\t%(title)s\t%(channel)s', q], timeout=120)
+    items = []
+    for ln in out.splitlines():
+        p = ln.split('\t')
+        if len(p) < 5:
+            continue
+        try:
+            dur = float(p[1]) if p[1] not in ('NA', 'None', '') else 0
+            views = int(float(p[2])) if p[2] not in ('NA', 'None', '') else 0
+        except ValueError:
+            continue
+        title = p[3]
+        if dur < 40 * 60 or dur > 4 * 3600 or re.search(r'trailer|teaser|review|reaction|scene\b', title, re.I):
+            continue
+        items.append({'id': p[0], 'duration': dur, 'views': views, 'title': title, 'channel': p[4]})
+    if not items and rc != 0:
+        raise RuntimeError('YouTube search failed: ' + explain_ytdlp(err))
+    return items
+
+
+def pick_movie(items, used):
+    fresh = [i for i in items if i['id'] not in used] or items
+    fresh = sorted(fresh, key=lambda i: -i['views'])[:5]
+    return random.choice(fresh) if fresh else None
+
+
+def movie_info(url):
+    rc, out, err = ytdlp(['--no-playlist', '--skip-download', '--print', '%(id)s\t%(duration)s\t%(title)s\t%(channel)s', url], timeout=120)
+    if rc != 0 or '\t' not in out:
+        raise RuntimeError('Could not read that link: ' + explain_ytdlp(err))
+    p = out.strip().splitlines()[-1].split('\t')
+    return {'id': p[0], 'duration': float(p[1]) if p[1] not in ('NA', '') else 0, 'title': p[2], 'channel': p[3]}
+
+
+# ------------------------------------------------------------------ transcript
+def parse_json3(raw, bucket=10):
+    """YouTube json3 captions -> list of (seconds, text) grouped every `bucket` seconds"""
+    j = json.loads(raw)
+    rows = {}
+    for ev in j.get('events', []):
+        segs = ev.get('segs') or []
+        txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
+        if not txt:
+            continue
+        t = int(ev.get('tStartMs', 0) / 1000)
+        k = t - t % bucket
+        rows.setdefault(k, []).append(txt)
+    return [(k, ' '.join(v)) for k, v in sorted(rows.items())]
+
+
+def get_transcript(url, vid):
+    d = W / 'sub'; d.mkdir(exist_ok=True)
+    ytdlp(['--no-playlist', '--skip-download', '--write-auto-subs', '--write-subs', '--sub-langs', 'en.*,en', '--sub-format', 'json3',
+           '-o', str(d / '%(id)s'), url], timeout=300)
+    fs = sorted(glob.glob(str(d / f'{vid}*.json3')))
+    if not fs:
+        return None
+    try:
+        rows = parse_json3(open(fs[0], encoding='utf-8').read())
+    except Exception as e:
+        print('subtitle parse failed', e)
+        return None
+    if len(rows) < 20:
+        return None
+    return '\n'.join(f'[{t // 60}:{t % 60:02d}] {x}' for t, x in rows)
+
+
+# ------------------------------------------------------------------ gemini
+_GN = {'n': 0}
+
+
+def gemini(parts, system, temp=0.7):
+    if not GEMINI_KEYS:
+        raise RuntimeError('No GEMINI_KEYS secret in GitHub (add the Gemini keys, separated by commas).')
+    body = {'systemInstruction': {'parts': [{'text': system}]}, 'contents': [{'role': 'user', 'parts': parts}],
+            'generationConfig': {'temperature': temp, 'responseMimeType': 'application/json'}}
+    last = ''
+    for rnd in range(4):
+        for _ in range(len(GEMINI_KEYS)):
+            key = GEMINI_KEYS[_GN['n'] % len(GEMINI_KEYS)]; _GN['n'] += 1
+            try:
+                r = requests.post(f'https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={key}', json=body, timeout=280)
+                if r.status_code == 200:
+                    txt = ''.join(p.get('text', '') for p in r.json()['candidates'][0]['content']['parts'])
+                    return extract_json(txt)
+                last = f'{r.status_code} {r.text[:150]}'; print('gemini', last)
+            except Exception as e:
+                last = str(e)[:150]; print('gemini try failed', last)
+            time.sleep(3)
+        time.sleep(10 * (rnd + 1))
+    raise RuntimeError('Gemini did not answer: ' + last)
+
+
+def extract_json(txt):
+    txt = txt.strip()
+    txt = re.sub(r'^```(?:json)?|```$', '', txt, flags=re.M).strip()
+    try:
+        return json.loads(txt)
+    except Exception:
+        m = re.search(r'(\{.*\}|\[.*\])', txt, re.S)
+        return json.loads(m.group(1))
+
+
+MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real Nollywood / African movie clip with a silent man in a suit reacting on top.
+You are given a movie (transcript with [minutes:seconds] times, or the video itself). Find the 3 BEST moments for the clip.
+A moment is ONE continuous scene of {MIN_LEN} to {MAX_LEN} seconds with a clear start and a strong payoff: a shock, a fight, a betrayal, a reveal, a slap, a confession, a twist.
+The 3 moments must not overlap. Never use the first 3 minutes (intro) or the last 3 minutes (end credits).
+For each moment write, in SIMPLE English a child can read:
+- "start" and "end": seconds from the start of the movie (end - start between {MIN_LEN} and {MAX_LEN})
+- "title": short, curious, no spoilers of the very end, under 70 characters
+- "hook": the first caption, a strong question or shock line that matches what happens in the first 10 seconds, under 60 characters
+- "captions": a list of {{"t": seconds from the start of the CLIP, "text": caption}} - about one new caption every 12 to 18 seconds, first one at t=0 (the hook). Each caption reacts to what is happening at that time. Short (under 55 characters), plain words, no hashtags.
+- "beats": a list of {{"t": seconds from the start of the CLIP, "face": one of {FACES}, "move": one of {MOVES}}} - the reaction man changes face every 3 to 6 seconds to match the scene (shock when something shocking is said, laugh when funny, angry when someone is wicked, sad when someone suffers). First beat at t=0. Use "punch" on a big shock, "shake" for disbelief, "pulse" for tension, "none" otherwise.
+- "why": one short sentence on why this moment is strong.
+Answer with JSON only: {{"moments": [ ... 3 items ... ]}}"""
+
+
+def clean_moments(raw, total):
+    """validate Gemini's answer: clamp times, drop overlaps, fix beats and captions"""
+    items = raw.get('moments') if isinstance(raw, dict) else raw
+    out = []
+    for m in items or []:
+        try:
+            s = float(m['start']); e = float(m['end'])
+        except Exception:
+            continue
+        if e - s < MIN_LEN - 20 or e - s > MAX_LEN + 30:
+            e = s + min(MAX_LEN, max(MIN_LEN, e - s))
+        s = max(0, s)
+        if total:
+            if s < 150: s = 150
+            if e > total - 150: e = total - 150
+        if e - s < 60:
+            continue
+        if any(not (e <= o['start'] or s >= o['end']) for o in out):
+            continue
+        L = e - s
+        beats = []
+        for b in m.get('beats') or []:
+            try:
+                t = float(b['t'])
+            except Exception:
+                continue
+            if 0 <= t < L:
+                beats.append({'t': round(t, 2), 'face': b.get('face') if b.get('face') in FACES else 'neutral',
+                              'move': b.get('move') if b.get('move') in MOVES else 'none'})
+        beats.sort(key=lambda b: b['t'])
+        if not beats or beats[0]['t'] > 0.5:
+            beats.insert(0, {'t': 0, 'face': 'neutral', 'move': 'none'})
+        caps = []
+        for c in m.get('captions') or []:
+            try:
+                t = float(c['t']); tx = str(c['text']).strip()
+            except Exception:
+                continue
+            if tx and 0 <= t < L:
+                caps.append({'t': round(t, 2), 'text': tx[:70]})
+        caps.sort(key=lambda c: c['t'])
+        hook = str(m.get('hook') or '').strip()[:70]
+        if not caps or caps[0]['t'] > 1:
+            caps.insert(0, {'t': 0, 'text': hook or 'WAIT FOR IT...'})
+        out.append({'start': round(s, 1), 'end': round(e, 1), 'title': str(m.get('title') or '').strip()[:90] or 'Nollywood moment',
+                    'hook': hook or caps[0]['text'], 'captions': caps, 'beats': beats, 'why': str(m.get('why') or '')[:160]})
+        if len(out) == 3:
+            break
+    return out
+
+
+# ------------------------------------------------------------------ download
+def cut_section(url, start, end, dest, height=720):
+    """download only start..end of the movie"""
+    for f in glob.glob(dest + '.*'):
+        os.remove(f)
+    sec = f'*{int(start)}-{int(end)}'
+    base = ['--no-playlist', '--download-sections', sec, '--force-keyframes-at-cuts', '--merge-output-format', 'mp4',
+            '-f', f'bv*[height<={height}][ext=mp4]+ba[ext=m4a]/b[height<={height}]/b', '-o', dest + '.%(ext)s', url]
+    rc, out, err = ytdlp(base, timeout=1500)
+    fs = [f for f in glob.glob(dest + '.*') if not f.endswith('.part')]
+    if rc != 0 or not fs:
+        rc, out, err = ytdlp(['--extractor-args', 'youtube:player_client=tv,web_safari'] + base, timeout=1500)
+        fs = [f for f in glob.glob(dest + '.*') if not f.endswith('.part')]
+    if not fs:
+        raise RuntimeError('Could not download the clip: ' + explain_ytdlp(err))
+    return fs[0]
+
+
+def small_preview(src, dest):
+    """about 360p so it fits Telegram's 50 MB limit"""
+    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', src, '-vf', 'scale=-2:360', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30',
+                    '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', dest], check=True)
+    return dest
+
+
+# ------------------------------------------------------------------ the reaction man (made once, kept in Supabase)
+MAN = ('close-up head and shoulders portrait of a handsome Black African man in his thirties, short hair, neat trimmed beard, dark navy suit, white shirt, '
+       'plain dark blue studio background, face centered in the frame, looking at the camera, sharp realistic photo')
+FACE_LOOK = {
+    'neutral': 'calm serious expression, mouth closed',
+    'shock': 'extremely shocked, eyes wide open, mouth open in disbelief',
+    'laugh': 'laughing out loud, big smile, eyes squeezed',
+    'angry': 'very angry, frowning eyebrows, clenched jaw',
+    'sad': 'sad and sorry, downturned mouth, worried eyebrows',
+    'confused': 'confused, one eyebrow raised, head tilted slightly',
+    'smirk': 'smug half smile, one eyebrow raised',
+}
+_AG = {'n': 0}
+
+
+def agnes_picture(prompt, dest, ref_urls=None):
+    if not AGNES_KEYS:
+        return None
+    body = {'model': 'agnes-image-2.1-flash', 'prompt': prompt[:1700], 'size': '1K', 'ratio': '1:1'}
+    if ref_urls:
+        body['prompt'] = ('Use the reference picture for the exact same man: same face, skin tone, hair, beard and suit. Only the expression changes. ' + prompt)[:1700]
+        body['extra_body'] = {'image': list(ref_urls), 'response_format': 'b64_json'}
+    else:
+        body['return_base64'] = True
+    for rnd in range(2):
+        for _ in range(len(AGNES_KEYS)):
+            key = AGNES_KEYS[_AG['n'] % len(AGNES_KEYS)]; _AG['n'] += 1
+            try:
+                r = requests.post(AGNES_URL, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}, json=body, timeout=170)
+                if r.status_code != 200:
+                    print('agnes', r.status_code, r.text[:120]); continue
+                d = (r.json().get('data') or [{}])[0]
+                if d.get('b64_json'):
+                    raw = base64.b64decode(re.sub(r'^data:[^,]+,', '', d['b64_json']))
+                elif d.get('url'):
+                    raw = requests.get(d['url'], timeout=90).content
+                else:
+                    continue
+                if len(raw) > 5000:
+                    open(dest, 'wb').write(raw)
+                    return dest
+            except Exception as e:
+                print('agnes try failed', str(e)[:120])
+        time.sleep(8)
+    return None
+
+
+def ensure_faces(needed):
+    """the same man every time: the neutral picture is the reference; each other face is made once and kept in Supabase"""
+    fd = W / 'faces'; fd.mkdir(exist_ok=True)
+    have = {}
+    for name in ['neutral'] + [n for n in needed if n != 'neutral']:
+        local = fd / f'{name}.png'
+        r = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
+        if r.status_code == 200 and len(r.content) > 5000:
+            local.write_bytes(r.content); have[name] = str(local); continue
+        ref = [public_url('clips/man/neutral.png')] if name != 'neutral' and 'neutral' in have else None
+        got = agnes_picture(f'{MAN}, {FACE_LOOK[name]}', str(local), ref)
+        if not got:
+            if name == 'neutral':
+                raise RuntimeError('Agnes could not make the reaction man picture (check AGNES_KEYS).')
+            have[name] = have['neutral']; continue
+        sb_put_file(f'clips/man/{name}.png', str(local), 'image/png')
+        have[name] = str(local)
+    return have
+
+
+# ------------------------------------------------------------------ actions
+def a_find():
+    used = (sb_json('clips/used.json') or {}).get('ids', [])
+    if URL:
+        info = movie_info(URL); url = f'https://www.youtube.com/watch?v={info["id"]}'
+    else:
+        if not QUERY:
+            raise RuntimeError('Tell me what film to look for, e.g. /newclip nollywood action revenge')
+        tell(f'🔎 Looking for a film: {QUERY}')
+        items = search_movies(QUERY)
+        info = pick_movie(items, used)
+        if not info:
+            raise RuntimeError('I found no full-length film for that search. Try other words, or send a YouTube link.')
+        url = f'https://www.youtube.com/watch?v={info["id"]}'
+    total = info.get('duration') or 0
+    tell(f'🎬 Film: {info["title"]} ({info["channel"]}, {int(total // 60)} min). Reading it to find the 3 best moments...')
+
+    vid = info['id']
+    tr = get_transcript(url, vid)
+    if tr:
+        parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT:\n{tr[:350000]}'}]
+    else:
+        tell('ℹ️ This film has no readable subtitles, so I let Gemini watch it directly.')
+        parts = [{'file_data': {'file_uri': url}}, {'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes). Watch it and find the moments.'}]
+    raw = gemini(parts, MOMENT_SYSTEM)
+    moments = clean_moments(raw, total)
+    if len(moments) < 1:
+        raise RuntimeError('Gemini did not give usable moments. Try again or send another link.')
+
+    job = {'id': JOB, 'url': url, 'movie': info, 'moments': moments, 'time': int(time.time())}
+    sb_put_json(f'clips/{JOB}/job.json', job)
+    sb_put_json('clips/used.json', {'ids': (used + [vid])[-60:]})
+
+    for i, m in enumerate(moments, 1):
+        try:
+            raw_clip = cut_section(url, m['start'], m['end'], str(W / f'p{i}'), height=360)
+            prev = small_preview(raw_clip, str(W / f'prev{i}.mp4'))
+            ok = send_video(prev, f'{i}️⃣ {m["title"]}\n🪝 {m["hook"]}\n⏱ {int(m["end"] - m["start"])} s · starts at {int(m["start"] // 60)}:{int(m["start"] % 60):02d}\n💡 {m["why"]}')
+            if not ok:
+                tell(f'{i}. {m["title"]}\n🪝 {m["hook"]}\n(preview video could not be sent)')
+        except Exception as e:
+            tell(f'{i}. {m["title"]} — preview failed: {str(e)[:300]}')
+    btn = [[{'text': f'✅ Make {i}', 'callback_data': f'clip_pick:{JOB}:{i}'} for i in range(1, len(moments) + 1)],
+           [{'text': '🗑 None of these', 'callback_data': f'clip_skip:{JOB}'}]]
+    tell('Which moment should I make into the Short?', btn)
+
+
+def a_make():
+    job = sb_json(f'clips/{JOB}/job.json')
+    if not job:
+        raise RuntimeError('That clip job is no longer saved. Send /newclip again.')
+    if PICK < 1 or PICK > len(job['moments']):
+        raise RuntimeError('Pick 1, 2 or 3.')
+    m = job['moments'][PICK - 1]
+    tell(f'🛠 Making moment {PICK}: {m["title"]}')
+    movie = cut_section(job['url'], m['start'], m['end'], str(W / 'movie'), height=720)
+    faces = ensure_faces(sorted({b['face'] for b in m['beats']}))
+    plan = {'movie': os.path.abspath(movie), 'faces': {k: os.path.abspath(v) for k, v in faces.items()}, 'title': m['title'],
+            'captions': m['captions'], 'beats': m['beats'], 'fill': 'crop'}
+    pj = W / 'plan.json'; pj.write_text(json.dumps(plan))
+    out = str(W / 'final.mp4')
+    subprocess.run([sys.executable, str(HERE / 'assemble_clip.py'), str(pj), out], check=True)
+    size = os.path.getsize(out)
+    sb_put_file(f'clips/{JOB}/final.mp4', out, 'video/mp4')
+    job['made'] = {'pick': PICK, 'title': m['title'], 'hook': m['hook'], 'movie_title': job['movie']['title']}
+    sb_put_json(f'clips/{JOB}/job.json', job)
+    cap = f'🎞 {m["title"]}\n{int(m["end"] - m["start"])} s · channel B'
+    btn = [[{'text': '✅ Post to YouTube', 'callback_data': f'clip_post:{JOB}'}, {'text': '🗑 Skip it', 'callback_data': f'clip_skip:{JOB}'}]]
+    if size < 49 * 1024 * 1024 and send_video(out, cap, btn):
+        return
+    tell(f'{cap}\n(too big for Telegram: {size // 1048576} MB) Watch: {public_url(f"clips/{JOB}/final.mp4")}', btn)
+
+
+def a_post():
+    job = sb_json(f'clips/{JOB}/job.json')
+    if not job or not job.get('made'):
+        raise RuntimeError('That video is no longer saved (already posted or skipped).')
+    mm = job['made']
+    desc = (f'{mm["hook"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n#nollywood #nigerianmovies #africanmovies #shorts')
+    r = requests.post(YT_URL, headers={'x-api-token': YT_TOKEN, 'Content-Type': 'application/json'},
+                      json={'video_url': public_url(f'clips/{JOB}/final.mp4'), 'title': (mm['title'] + ' #shorts')[:100], 'description': desc,
+                            'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
+    if r.status_code < 300:
+        tell(f'✅ Channel B: "{mm["title"]}" is on YouTube.\n{r.text[:200]}')
+        sb_delete([f'clips/{JOB}/job.json', f'clips/{JOB}/final.mp4'])
+    else:
+        tell(f'⚠️ The YouTube upload failed ({r.status_code}): {r.text[:300]}\nThe video is still saved. Press Post again to retry.',
+             [[{'text': '✅ Post to YouTube', 'callback_data': f'clip_post:{JOB}'}, {'text': '🗑 Skip it', 'callback_data': f'clip_skip:{JOB}'}]])
+        raise SystemExit(1)
+
+
+def a_skip():
+    sb_delete([f'clips/{JOB}/job.json', f'clips/{JOB}/final.mp4'])
+    tell('🗑 Skipped. Send /newclip for another one.')
+
+
+if __name__ == '__main__':
+    try:
+        {'find': a_find, 'make': a_make, 'post': a_post, 'skip': a_skip}[ACTION]()
+    except SystemExit:
+        raise
+    except Exception as e:
+        tell(f'⚠️ Clip lane ({ACTION}) stopped: {str(e)[:900]}')
+        print('FAILED:', e)
+        raise SystemExit(1)
