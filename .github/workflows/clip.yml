@@ -1,0 +1,89 @@
+name: Clip lane (channel B)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'find / make / post / skip'
+        required: true
+        default: 'find'
+        type: string
+      job:
+        description: 'Clip job id'
+        required: false
+        default: ''
+        type: string
+      query:
+        description: 'What film to look for (for find)'
+        required: false
+        default: ''
+        type: string
+      url:
+        description: 'A YouTube movie link (for find, instead of a search)'
+        required: false
+        default: ''
+        type: string
+      pick:
+        description: 'Which moment 1/2/3 (for make)'
+        required: false
+        default: '1'
+        type: string
+      tg_token:
+        description: 'Telegram bot token'
+        required: false
+        default: ''
+        type: string
+      tg_chat:
+        description: 'Telegram chat id'
+        required: false
+        default: ''
+        type: string
+      yt_token:
+        description: 'YouTube upload app token (channel B)'
+        required: false
+        default: ''
+        type: string
+      yt_url:
+        description: 'YouTube upload app address (channel B)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  clip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tools
+        run: |
+          pip install -q -U "yt-dlp[default]" requests pillow numpy
+          curl -fsSL https://deno.land/install.sh | sh >/dev/null 2>&1 || true
+          echo "$HOME/.deno/bin" >> $GITHUB_PATH
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-liberation >/dev/null
+      - name: YouTube cookies
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then printf '%s\n' "$YT_COOKIES" > "$RUNNER_TEMP/cookies.txt"; echo "cookies ready"; else echo "no YT_COOKIES secret"; fi
+      - name: Run
+        env:
+          ACTION: ${{ inputs.action }}
+          JOB: ${{ inputs.job }}
+          QUERY: ${{ inputs.query }}
+          URL: ${{ inputs.url }}
+          PICK: ${{ inputs.pick }}
+          TG_TOKEN: ${{ inputs.tg_token }}
+          TG_CHAT: ${{ inputs.tg_chat }}
+          YT_TOKEN: ${{ inputs.yt_token }}
+          YT_URL: ${{ inputs.yt_url }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SUPABASE_BUCKET: ${{ secrets.SUPABASE_BUCKET }}
+          AGNES_KEYS: ${{ secrets.AGNES_KEYS }}
+          GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}
+          YT_COOKIES_FILE: ${{ runner.temp }}/cookies.txt
+        run: python scripts/clip/clip_job.py
