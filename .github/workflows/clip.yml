@@ -64,6 +64,9 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh >/dev/null 2>&1 || true
           echo "$HOME/.deno/bin" >> $GITHUB_PATH
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-liberation >/dev/null
+      - name: Install the speech reader (optional, for films without subtitles)
+        continue-on-error: true
+        run: pip install -q faster-whisper
       - name: Install the YouTube HD helper (optional)
         continue-on-error: true
         run: |
@@ -96,3 +99,16 @@ jobs:
           GROQ_KEYS: ${{ secrets.GROQ_KEYS }}
           YT_COOKIES_FILE: ${{ runner.temp }}/cookies.txt
         run: python scripts/clip/clip_job.py
+      - name: Tell me if the job itself failed
+        if: failure() || cancelled()
+        env:
+          TG_TOKEN: ${{ inputs.tg_token }}
+          TG_CHAT: ${{ inputs.tg_chat }}
+          ACTION: ${{ inputs.action }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+            curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT}" \
+              --data-urlencode "text=⚠️ Clip lane (${ACTION}) stopped before it could finish. Open this page and read the red step: ${RUN_URL}" >/dev/null
+          fi
