@@ -104,6 +104,26 @@ def kaggle_cancel(ref):
     except Exception:
         pass
 
+
+def kaggle_delete_old_song_notebooks(user):
+    """Deletes ONLY this account's own song-engine-a / -b / -c notebooks (the ones this pipeline creates).
+    Asked for by the owner, to clear stuck/ghost sessions that count against Kaggle's 2-session limit.
+    The push right after re-creates song-engine-b fresh. Nothing else is touched."""
+    gone, failed = [], []
+    for slug in ('song-engine-a', 'song-engine-b', 'song-engine-c'):
+        ref = f'{user}/{slug}'
+        if kaggle_state(ref) == 'NONE':
+            continue  # does not exist
+        kaggle_cancel(ref)
+        try:
+            r = subprocess.run(['kaggle', 'kernels', 'delete', ref, '-y'], capture_output=True, text=True, env=kaggle_env(), timeout=90)
+            out = (r.stdout + r.stderr).strip()
+            print(f'delete {ref}: rc={r.returncode} {out[-200:]}')
+            (gone if r.returncode == 0 else failed).append(slug)
+        except Exception as e:
+            print(f'delete {ref} failed: {e}'); failed.append(slug)
+    return gone, failed
+
 def push_with_accelerator(d, accel=None):
     cmd = ['kaggle', 'kernels', 'push', '-p', str(d)]
     if accel:
@@ -128,8 +148,10 @@ def push_and_boot_kaggle(job, queue_wait_min=45):
     #    Waiting for a ghost never ends, so: tell the user once, then try to start the song anyway.
     st = kaggle_state(ref)
     if st in ('RUNNING', 'QUEUED'):
-        tell(f'ℹ️ Kaggle still lists an old run of {slug} as {st}. If you see nothing active on kaggle.com, it is a stuck ghost. I will try to start the song anyway.')
-        kaggle_cancel(ref)
+        tell(f'ℹ️ Kaggle still lists an old run of {slug} as {st}. Cleaning up my old song-engine notebooks on your Kaggle first, then starting the song.')
+        gone, failed = kaggle_delete_old_song_notebooks(user)
+        if gone: tell('🧹 Deleted old Kaggle notebooks: ' + ', '.join(gone))
+        if failed: tell('⚠️ Could not delete: ' + ', '.join(failed) + '. Delete them by hand on kaggle.com (profile > Your Work > Notebooks).')
 
     tpl = pathlib.Path(HERE, 'kaggle_acestep.py').read_text()
     jb = base64.b64encode(json.dumps(job).encode()).decode()
@@ -141,7 +163,7 @@ def push_and_boot_kaggle(job, queue_wait_min=45):
         'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true',
         'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
 
-    # 2. ONE push on the default GPU (the P100 is retired; Kaggle gives a T4 anyway). Nothing is deleted automatically.
+    # 2. ONE push on the default GPU (the P100 is retired; Kaggle gives a T4 anyway). Old song-engine notebooks are deleted only if Kaggle refuses or shows a stuck run.
     print(f'Pushing {ref} once (default GPU)...')
     t_push = time.time()
     try:
@@ -149,10 +171,16 @@ def push_and_boot_kaggle(job, queue_wait_min=45):
     except RuntimeError as e:
         if 'Maximum batch GPU session' not in str(e):
             raise
-        raise RuntimeError('Kaggle says 2 GPU runs are already counted on your account, but they can be invisible ghosts from old failed jobs. '
-                           'Do this once: on kaggle.com open your profile > Your Work > Notebooks, open each notebook named song-engine-..., '
-                           'press the three dots and choose Delete (or Stop session if it shows). If it still refuses after that, ask Kaggle support '
-                           'to clear the stuck queue. Then send the song again. (' + str(e)[-120:] + ')')
+        tell('ℹ️ Kaggle says 2 GPU sessions are already counted. Deleting my old song-engine notebooks on your Kaggle and trying once more.')
+        gone, failed = kaggle_delete_old_song_notebooks(user)
+        if gone: tell('🧹 Deleted old Kaggle notebooks: ' + ', '.join(gone))
+        time.sleep(20)
+        try:
+            push_with_accelerator(d, None)
+        except RuntimeError as e2:
+            raise RuntimeError('Kaggle still refuses after I deleted the song-engine notebooks (' + (', '.join(gone) or 'none could be deleted') +
+                               '). Ghost sessions may belong to other notebooks: on kaggle.com open profile > Your Work > Notebooks and delete/stop the running ones, '
+                               'or ask Kaggle support to clear the stuck queue. (' + str(e2)[-120:] + ')')
 
     # 3. wait in Kaggle's queue without pushing again
     told5 = told15 = False
@@ -173,7 +201,7 @@ def push_and_boot_kaggle(job, queue_wait_min=45):
         if waited > 15 * 60 and not told15:
             tell('⏳ Still in the Kaggle queue after 15 minutes. Still waiting.')
             told15 = True
-    raise RuntimeError(f'Kaggle gave no GPU in {queue_wait_min} minutes. Try again later (night time is usually quieter). The waiting session on kaggle.com/code/{ref} will be cleaned up automatically on the next song.')
+    raise RuntimeError(f'Kaggle gave no GPU in {queue_wait_min} minutes. Try again later (night time is usually quieter). The waiting session on kaggle.com/code/{ref} is cleaned up automatically on the next song.')
 
 def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
     """watch the status file the Kaggle notebook writes; also watch what Kaggle itself says, so a stuck job is explained, not just 'timed out'"""
