@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: 'find / make / post / skip'
+        description: 'find / make / post / skip / faces'
         required: true
         default: 'find'
         type: string
@@ -64,6 +64,14 @@ jobs:
           curl -fsSL https://deno.land/install.sh | sh >/dev/null 2>&1 || true
           echo "$HOME/.deno/bin" >> $GITHUB_PATH
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-liberation >/dev/null
+      - name: Install the YouTube HD helper (optional)
+        continue-on-error: true
+        run: |
+          pip install -q -U bgutil-ytdlp-pot-provider
+          V=$(pip show bgutil-ytdlp-pot-provider | awk '/^Version/{print $2}')
+          git clone --depth 1 --branch "$V" https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-ytdlp-pot-provider"
+          cd "$HOME/bgutil-ytdlp-pot-provider/server" && npm ci --silent && npx tsc
+          ls build/generate_once.js && echo "HD helper ready"
       - name: YouTube cookies
         env:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
