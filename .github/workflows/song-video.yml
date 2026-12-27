@@ -99,6 +99,8 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE2_USERNAME: ${{ secrets.KAGGLE2_USERNAME }}
+          KAGGLE2_API_TOKEN: ${{ secrets.KAGGLE2_API_TOKEN }}
         run: python scripts/song/run_song_job.py "$JOB" "${ACTION:-make}"
       - name: Tell Telegram if the job crashed
         if: failure()
