@@ -27,6 +27,14 @@ def find_font(plan, bold=True):
     return None
 
 
+def src_height(path):
+    r = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=height', '-of', 'csv=p=0', path], capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip().splitlines()[0])
+    except Exception:
+        return 720
+
+
 def probe(path):
     r = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height',
                         '-of', 'json', path], capture_output=True, text=True)
@@ -152,8 +160,12 @@ def main(plan_path, out_path):
 
     bar_png = out_path + '.bar.png'
     Image.fromarray(bar).save(bar_png)
-    fc = (f'[1:v]scale=-2:{MID_H},crop={W}:{MID_H},setsar=1[mid];' if plan.get('fill', 'crop') == 'crop'
-          else f'[1:v]scale={W}:-2,pad={W}:{MID_H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[mid];')
+    # clean-up for soft sources: sharp scaling (lanczos), light noise removal, gentle sharpen. Stronger when the source is small.
+    sh = src_height(movie)
+    clean = ',hqdn3d=1.6:1.6:6:6,unsharp=5:5:0.9:5:5:0.0' if sh < 540 else (',hqdn3d=1.0:1.0:4:4,unsharp=5:5:0.5:5:5:0.0' if sh < 720 else ',unsharp=5:5:0.35:5:5:0.0')
+    print('movie source height', sh, '-> clean-up', clean)
+    fc = (f'[1:v]scale=-2:{MID_H}:flags=lanczos,crop={W}:{MID_H}{clean},setsar=1[mid];' if plan.get('fill', 'crop') == 'crop'
+          else f'[1:v]scale={W}:-2:flags=lanczos,pad={W}:{MID_H}:(ow-iw)/2:(oh-ih)/2:black{clean},setsar=1[mid];')
     fc += '[0:v][mid]vstack=inputs=2[tm];[tm][2:v]vstack=inputs=2[v]'
     inputs = ['-i', tmp_top, '-i', movie, '-loop', '1', '-framerate', str(FPS), '-t', f'{dur:.3f}', '-i', bar_png]
     amap = ['-map', '1:a'] if has_a else []
