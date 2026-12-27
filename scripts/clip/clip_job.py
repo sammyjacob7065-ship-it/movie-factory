@@ -645,17 +645,40 @@ def a_make():
     tell(f'{cap}\n(too big for Telegram: {size // 1048576} MB) Watch: {public_url(f"clips/{JOB}/final.mp4")}', btn)
 
 
+JUNK = re.compile(r'\b(full\s*movie|full\s*film|latest|new|nigerian|nollywood|african|ghana(?:ian)?|movies?|films?|20\d\d|hd|official|trending|part\s*\d+|episode\s*\d+)\b', re.I)
+
+
+def clean_movie_title(raw):
+    """'MY HOUSEMATE- NIGERIAN MOVIES 2026 LATEST FULL MOVIE (BOLAJI OGUNMOLA TV and BabarexTV)' -> 'My Housemate'"""
+    raw = raw or ''
+    head = re.split(r'[\(\[]', raw, 1)[0]
+    t = head if len(head.strip()) >= 3 else re.sub(r'[\(\[][^\)\]]*[\)\]]', ' ', raw)
+    parts = [p.strip() for p in re.split(r'\s*[|\u2013\u2014]\s*|\s-\s|-\s|\s-|:', t) if p.strip()]
+    best = ''
+    for p in parts:
+        c = re.sub(r'\s+', ' ', JUNK.sub(' ', p)).strip(' -|:,.!')
+        if len(c) >= 3:
+            best = c
+            break
+    if not best:
+        best = re.sub(r'\s+', ' ', JUNK.sub(' ', t)).strip(' -|:,.!') or (raw or '').strip()
+    if best.isupper() or best.islower():
+        best = best.title()
+    return best[:80]
+
+
 def a_post():
     job = sb_json(f'clips/{JOB}/job.json')
     if not job or not job.get('made'):
         raise RuntimeError('That video is no longer saved (already posted or skipped).')
     mm = job['made']
-    desc = (f'{mm["hook"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n#moviegist #movieclips #nollywood #hollywood #shorts')
+    yt_title = (clean_movie_title(mm.get('movie_title')) or mm['title'])
+    desc = (f'{mm["hook"]}\n\n🎬 {mm["movie_title"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n#moviegist #movieclips #nollywood #hollywood #shorts')
     r = requests.post(YT_URL, headers={'x-api-token': YT_TOKEN, 'Content-Type': 'application/json'},
-                      json={'video_url': public_url(f'clips/{JOB}/final.mp4'), 'title': (mm['title'] + ' #shorts')[:100], 'description': desc,
+                      json={'video_url': public_url(f'clips/{JOB}/final.mp4'), 'title': (yt_title + ' #shorts')[:100], 'description': desc,
                             'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
     if r.status_code < 300:
-        tell(f'✅ Channel B: "{mm["title"]}" is on YouTube.\n{r.text[:200]}')
+        tell(f'✅ Channel B: "{yt_title}" is on YouTube.\n{r.text[:200]}')
         sb_delete([f'clips/{JOB}/job.json', f'clips/{JOB}/final.mp4'])
     else:
         tell(f'⚠️ The YouTube upload failed ({r.status_code}): {r.text[:300]}\nThe video is still saved. Press Post again to retry.',

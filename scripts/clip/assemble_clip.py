@@ -146,6 +146,7 @@ def main(plan_path, out_path):
         im = cover(faces.get(b.get('face'), faces[default_face]), W, TOP_H, z, dx, dy).convert('RGBA')
         # soft dark gradient under the caption is baked by the caption outline; keep it simple and sharp
         im.alpha_composite(cap_at(t))
+        ImageDraw.Draw(im).rectangle((0, TOP_H - 8, W, TOP_H), fill=(255, 196, 0, 255))   # thin yellow line between the reaction man and the movie
         enc.stdin.write(np.asarray(im.convert('RGB')).tobytes())
     enc.stdin.close(); enc.wait()
 
