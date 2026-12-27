@@ -125,7 +125,7 @@ def video_id(url):
 
 
 def search_movies(query):
-    q = f'ytsearch15:{query} full movie'
+    q = f'ytsearch25:{query} full movie'
     rc, out, err = ytdlp(['--flat-playlist', '--print', '%(id)s\t%(duration)s\t%(view_count)s\t%(title)s\t%(channel)s', q], timeout=120)
     items = []
     for ln in out.splitlines():
@@ -564,9 +564,9 @@ def a_find():
         if not items:
             raise RuntimeError('I found no full-length film for that search. Try other words, or send a YouTube link.')
         fresh = [i for i in items if i['id'] not in used] or items
-        top = sorted(fresh, key=lambda i: -i['views'])[:8]
+        top = sorted(fresh, key=lambda i: -i['views'])[:16]
         random.shuffle(top)
-        candidates = top[:6]
+        candidates = top[:12]
     tr, info = None, None
     for c in candidates:
         t = get_transcript(f'https://www.youtube.com/watch?v={c["id"]}', c['id'])
