@@ -199,64 +199,80 @@ def push_and_boot_kaggle(job, queue_wait_min=45):
                                '). Ghost sessions may belong to other notebooks: on kaggle.com open profile > Your Work > Notebooks and delete/stop the running ones, '
                                'or ask Kaggle support to clear the stuck queue. (' + str(e2)[-120:] + ')')
 
-    # 3. wait in Kaggle's queue. If the main account has no GPU after 8 minutes, ALSO start the same song on the backup account.
-    #    The first one that really starts wins; the other is cancelled at once, so only one song is ever made.
-    live = {0: ref}
+    # 3. TWO tickets per account. In your last good run two queued sessions were alive at once and one of them got the GPU (after about 9 minutes).
+    #    So we queue the same song twice (notebooks song-engine-b and song-engine-a). If the main account has no GPU after 8 minutes, the backup account queues two as well.
+    #    The first one that really starts wins; every other ticket is cancelled at once, so only one song is made.
+    def write_meta(user_, slug_):
+        (d / 'kernel-metadata.json').write_text(json.dumps({
+            'id': f'{user_}/{slug_}', 'title': slug_, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
+            'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true',
+            'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
+
+    live = {(0, slug): ref}
+    try:
+        write_meta(user, 'song-engine-a')
+        push_with_accelerator(d, None, 0)
+        live[(0, 'song-engine-a')] = f'{user}/song-engine-a'
+        print('second ticket queued on the main account')
+    except Exception as e:
+        print('second ticket not started:', str(e)[-200:])
     started_backup = False
     told5 = told15 = False
     while time.time() - t_push < queue_wait_min * 60:
         time.sleep(20)
         waited = int(time.time() - t_push)
         states = {}
-        for acct, r_ in list(live.items()):
-            states[acct] = kaggle_state(r_, acct)
-        print(f'kaggle says: {states} ({waited}s)')
+        for key, r_ in list(live.items()):
+            states[key] = kaggle_state(r_, key[0])
+        print('kaggle says:', {f'{k[0]}:{k[1][-1]}': v for k, v in states.items()}, f'({waited}s)')
         st_file = sb_json(f'songs/{job["id"]}.status.json')
         file_started = bool(st_file and st_file.get('time', 0) > t_push - 30 and st_file.get('state') != 'queued')
         winner = None
-        for acct, ks in states.items():
+        for key, ks in states.items():
             if ks == 'RUNNING':
-                winner = acct; break
+                winner = key; break
         if winner is None and file_started:
-            winner = 0 if 0 in live else next(iter(live))
+            winner = next((k for k in live if k[0] == 0), None) or next(iter(live))
         if winner is not None:
-            for acct, r_ in live.items():
-                if acct != winner:
-                    kaggle_cancel(r_, acct)
-            _ACCT['v'] = winner
-            if winner == 1:
+            for key, r_ in live.items():
+                if key != winner:
+                    kaggle_cancel(r_, key[0])
+            _ACCT['v'] = winner[0]
+            if winner[0] == 1:
                 tell('✅ The backup Kaggle account got a GPU first, so the song is being made there.')
-            print('Kaggle booted on account', winner)
+            print('Kaggle booted on', winner)
             return live[winner]
-        for acct, ks in list(states.items()):
+        for key, ks in list(states.items()):
             if ks in ('ERROR', 'CANCEL_ACKNOWLEDGED'):
-                print(f'account {acct} stopped ({ks})'); live.pop(acct, None)
+                print(f'ticket {key} stopped ({ks})'); live.pop(key, None)
         if not live:
             raise RuntimeError(f'Kaggle stopped the session before it started. Check the notebook log on kaggle.com/code/{ref}')
-        if waited > 8 * 60 and not started_backup and has_backup() and 1 not in live:
+        if waited > 8 * 60 and not started_backup and has_backup():
             started_backup = True
             try:
                 buser = kaggle_user(1)
-                bref = f'{buser}/{slug}'
-                (d / 'kernel-metadata.json').write_text(json.dumps({
-                    'id': bref, 'title': slug, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
-                    'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true',
-                    'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
-                push_with_accelerator(d, None, 1)
-                live[1] = bref
-                tell('🔁 No GPU yet on the main Kaggle account. I also started the same song on your backup account. Whichever gets a GPU first will make it.')
+                for sl in ('song-engine-b', 'song-engine-a'):
+                    try:
+                        write_meta(buser, sl)
+                        push_with_accelerator(d, None, 1)
+                        live[(1, sl)] = f'{buser}/{sl}'
+                    except Exception as e1:
+                        print('backup ticket failed:', sl, str(e1)[-200:])
+                if any(k[0] == 1 for k in live):
+                    tell('🔁 No GPU yet on the main Kaggle account. I also queued the same song on your backup account. Whichever gets a GPU first will make it.')
+                else:
+                    tell('⚠️ I could not start the backup Kaggle account. Still waiting on the main one.')
             except Exception as e:
                 print('backup account push failed:', str(e)[-300:])
-                tell('⚠️ I could not start the backup Kaggle account (' + str(e)[-160:] + '). Still waiting on the main one.')
         if waited > 5 * 60 and not told5:
             tell('⏳ Kaggle has no free GPU right now, so the song is waiting in its queue. This is normal at busy hours. I will keep waiting (up to 45 minutes).')
             told5 = True
         if waited > 15 * 60 and not told15:
             tell('⏳ Still in the Kaggle queue after 15 minutes. Still waiting.')
             told15 = True
-    for acct, r_ in live.items():
-        kaggle_cancel(r_, acct)
-    raise RuntimeError(f'Kaggle gave no GPU in {queue_wait_min} minutes' + (' on either account' if 1 in live else '') + '. Try again later (night time is usually quieter). The waiting sessions are cancelled.')
+    for key, r_ in live.items():
+        kaggle_cancel(r_, key[0])
+    raise RuntimeError(f'Kaggle gave no GPU in {queue_wait_min} minutes' + (' on either account' if any(k[0] == 1 for k in live) else '') + '. Try again later. The waiting sessions are cancelled.')
 
 
 def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
