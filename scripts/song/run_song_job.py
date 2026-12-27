@@ -77,17 +77,34 @@ def public_url(path):
 
 
 # ------------------------------------------------------------------ Kaggle
-def kaggle_env():
+_ACCT = {'v': 0}   # 0 = main Kaggle account, 1 = backup account (KAGGLE2_* secrets)
+
+
+def has_backup():
+    return bool((os.environ.get('KAGGLE2_USERNAME') or '').strip() and ((os.environ.get('KAGGLE2_API_TOKEN') or '').strip() or (os.environ.get('KAGGLE2_KEY') or '').strip()))
+
+
+def kaggle_user(acct=None):
+    acct = _ACCT['v'] if acct is None else acct
+    return ((os.environ.get('KAGGLE2_USERNAME') if acct == 1 else os.environ.get('KAGGLE_USERNAME')) or '').strip()
+
+
+def kaggle_env(acct=None):
+    acct = _ACCT['v'] if acct is None else acct
     e = dict(os.environ)
+    if acct == 1:
+        e['KAGGLE_USERNAME'] = e.get('KAGGLE2_USERNAME', '')
+        e['KAGGLE_KEY'] = e.get('KAGGLE2_KEY', '')
+        e['KAGGLE_API_TOKEN'] = e.get('KAGGLE2_API_TOKEN', '')
     for k in ('KAGGLE_USERNAME', 'KAGGLE_KEY', 'KAGGLE_API_TOKEN'):
         if not (e.get(k) or '').strip():
             e.pop(k, None)
     return e
 
 
-def kaggle_state(ref):
+def kaggle_state(ref, acct=None):
     try:
-        r = subprocess.run(['kaggle', 'kernels', 'status', ref], capture_output=True, text=True, env=kaggle_env(), timeout=90)
+        r = subprocess.run(['kaggle', 'kernels', 'status', ref], capture_output=True, text=True, env=kaggle_env(acct), timeout=90)
         out = (r.stdout + r.stderr).strip()
         m = re.search(r'KernelWorkerStatus\.(\w+)', out)
         if m:
@@ -97,10 +114,10 @@ def kaggle_state(ref):
         return 'UNKNOWN'
 
 
-def kaggle_cancel(ref):
+def kaggle_cancel(ref, acct=None):
     """Best-effort cancel if a previous or queued Kaggle run is stuck."""
     try:
-        subprocess.run(['kaggle', 'kernels', 'cancel', ref], capture_output=True, text=True, env=kaggle_env(), timeout=45)
+        subprocess.run(['kaggle', 'kernels', 'cancel', ref], capture_output=True, text=True, env=kaggle_env(acct), timeout=45)
     except Exception:
         pass
 
@@ -124,14 +141,14 @@ def kaggle_delete_old_song_notebooks(user):
             print(f'delete {ref} failed: {e}'); failed.append(slug)
     return gone, failed
 
-def push_with_accelerator(d, accel=None):
+def push_with_accelerator(d, accel=None, acct=None):
     cmd = ['kaggle', 'kernels', 'push', '-p', str(d)]
     if accel:
         cmd += ['--accelerator', accel]
-    r = subprocess.run(cmd, capture_output=True, text=True, env=kaggle_env())
+    r = subprocess.run(cmd, capture_output=True, text=True, env=kaggle_env(acct))
     print(r.stdout, r.stderr)
     if r.returncode != 0 and accel and 'accelerator' in (r.stderr + r.stdout).lower():
-        r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d)], capture_output=True, text=True, env=kaggle_env())
+        r = subprocess.run(['kaggle', 'kernels', 'push', '-p', str(d)], capture_output=True, text=True, env=kaggle_env(acct))
         print(r.stdout, r.stderr)
     if r.returncode != 0:
         raise RuntimeError('Kaggle push failed: ' + (r.stderr or r.stdout)[-500:])
@@ -182,26 +199,65 @@ def push_and_boot_kaggle(job, queue_wait_min=45):
                                '). Ghost sessions may belong to other notebooks: on kaggle.com open profile > Your Work > Notebooks and delete/stop the running ones, '
                                'or ask Kaggle support to clear the stuck queue. (' + str(e2)[-120:] + ')')
 
-    # 3. wait in Kaggle's queue without pushing again
+    # 3. wait in Kaggle's queue. If the main account has no GPU after 8 minutes, ALSO start the same song on the backup account.
+    #    The first one that really starts wins; the other is cancelled at once, so only one song is ever made.
+    live = {0: ref}
+    started_backup = False
     told5 = told15 = False
     while time.time() - t_push < queue_wait_min * 60:
         time.sleep(20)
-        ks = kaggle_state(ref)
         waited = int(time.time() - t_push)
-        print(f'kaggle says: {ks} ({waited}s)')
+        states = {}
+        for acct, r_ in list(live.items()):
+            states[acct] = kaggle_state(r_, acct)
+        print(f'kaggle says: {states} ({waited}s)')
         st_file = sb_json(f'songs/{job["id"]}.status.json')
-        if ks == 'RUNNING' or (st_file and st_file.get('time', 0) > t_push - 30 and st_file.get('state') != 'queued'):
-            print('Kaggle booted!')
-            return ref
-        if ks in ('ERROR', 'CANCEL_ACKNOWLEDGED'):
-            raise RuntimeError(f'Kaggle stopped the session before it started ({ks}). Check the notebook log on kaggle.com/code/{ref}')
+        file_started = bool(st_file and st_file.get('time', 0) > t_push - 30 and st_file.get('state') != 'queued')
+        winner = None
+        for acct, ks in states.items():
+            if ks == 'RUNNING':
+                winner = acct; break
+        if winner is None and file_started:
+            winner = 0 if 0 in live else next(iter(live))
+        if winner is not None:
+            for acct, r_ in live.items():
+                if acct != winner:
+                    kaggle_cancel(r_, acct)
+            _ACCT['v'] = winner
+            if winner == 1:
+                tell('✅ The backup Kaggle account got a GPU first, so the song is being made there.')
+            print('Kaggle booted on account', winner)
+            return live[winner]
+        for acct, ks in list(states.items()):
+            if ks in ('ERROR', 'CANCEL_ACKNOWLEDGED'):
+                print(f'account {acct} stopped ({ks})'); live.pop(acct, None)
+        if not live:
+            raise RuntimeError(f'Kaggle stopped the session before it started. Check the notebook log on kaggle.com/code/{ref}')
+        if waited > 8 * 60 and not started_backup and has_backup() and 1 not in live:
+            started_backup = True
+            try:
+                buser = kaggle_user(1)
+                bref = f'{buser}/{slug}'
+                (d / 'kernel-metadata.json').write_text(json.dumps({
+                    'id': bref, 'title': slug, 'code_file': 'script.py', 'language': 'python', 'kernel_type': 'script',
+                    'is_private': 'true', 'enable_gpu': 'true', 'enable_internet': 'true',
+                    'dataset_sources': [], 'competition_sources': [], 'kernel_sources': []}, indent=1))
+                push_with_accelerator(d, None, 1)
+                live[1] = bref
+                tell('🔁 No GPU yet on the main Kaggle account. I also started the same song on your backup account. Whichever gets a GPU first will make it.')
+            except Exception as e:
+                print('backup account push failed:', str(e)[-300:])
+                tell('⚠️ I could not start the backup Kaggle account (' + str(e)[-160:] + '). Still waiting on the main one.')
         if waited > 5 * 60 and not told5:
-            tell('⏳ Kaggle has no free GPU right now, so the song is waiting in its queue. This is normal at busy hours. I will keep waiting (up to 45 minutes) and will not start a second one.')
+            tell('⏳ Kaggle has no free GPU right now, so the song is waiting in its queue. This is normal at busy hours. I will keep waiting (up to 45 minutes).')
             told5 = True
         if waited > 15 * 60 and not told15:
             tell('⏳ Still in the Kaggle queue after 15 minutes. Still waiting.')
             told15 = True
-    raise RuntimeError(f'Kaggle gave no GPU in {queue_wait_min} minutes. Try again later (night time is usually quieter). The waiting session on kaggle.com/code/{ref} is cleaned up automatically on the next song.')
+    for acct, r_ in live.items():
+        kaggle_cancel(r_, acct)
+    raise RuntimeError(f'Kaggle gave no GPU in {queue_wait_min} minutes' + (' on either account' if 1 in live else '') + '. Try again later (night time is usually quieter). The waiting sessions are cancelled.')
+
 
 def wait_for_audio(job_id, ref, max_min=75, start_wait_min=35):
     """watch the status file the Kaggle notebook writes; also watch what Kaggle itself says, so a stuck job is explained, not just 'timed out'"""
