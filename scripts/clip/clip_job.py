@@ -231,19 +231,24 @@ def gemini(parts, system, temp=0.7):
     body = {'systemInstruction': {'parts': [{'text': system}]}, 'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': {'temperature': temp, 'responseMimeType': 'application/json'}}
     last = ''
-    for rnd in range(4):
-        for _ in range(len(GEMINI_KEYS)):
+    models = [GEMINI_MODEL] + [m for m in ('gemini-2.5-flash', 'gemini-2.0-flash') if m != GEMINI_MODEL]
+    for model in models:
+        busy = 0
+        for _ in range(len(GEMINI_KEYS) + 1):
             key = GEMINI_KEYS[_GN['n'] % len(GEMINI_KEYS)]; _GN['n'] += 1
             try:
-                r = requests.post(f'https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={key}', json=body, timeout=280)
+                r = requests.post(f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}', json=body, timeout=120)
                 if r.status_code == 200:
                     txt = ''.join(p.get('text', '') for p in r.json()['candidates'][0]['content']['parts'])
                     return extract_json(txt)
-                last = f'{r.status_code} {r.text[:150]}'; print('gemini', last)
+                last = f'{model} {r.status_code} {r.text[:120]}'; print('gemini', last)
+                if r.status_code in (503, 500):
+                    busy += 1
+                    if busy >= 2:
+                        break  # the model itself is overloaded: other keys will not help, try the next model
             except Exception as e:
                 last = str(e)[:150]; print('gemini try failed', last)
             time.sleep(3)
-        time.sleep(10 * (rnd + 1))
     raise RuntimeError('Gemini did not answer: ' + last)
 
 
@@ -260,7 +265,7 @@ def extract_json(txt):
 _GQ = {'n': 0}
 
 
-def shrink_transcript(tr, max_chars=22000):
+def shrink_transcript(tr, max_chars=12000):
     """Groq's free plan takes less text per minute, so keep a spread of the whole film: first part of every line, evenly sampled"""
     lines = tr.splitlines()
     if len(tr) <= max_chars:
@@ -276,7 +281,7 @@ def shrink_transcript(tr, max_chars=22000):
 def groq(user_text, system, temp=0.6):
     if not GROQ_KEYS:
         raise RuntimeError('No GROQ_KEYS secret (fallback AI).')
-    body = {'model': GROQ_MODEL, 'temperature': temp, 'max_tokens': 6000, 'response_format': {'type': 'json_object'},
+    body = {'model': GROQ_MODEL, 'temperature': temp, 'max_tokens': 3000, 'response_format': {'type': 'json_object'},
             'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_text}]}
     last = ''
     for rnd in range(3):
@@ -286,7 +291,9 @@ def groq(user_text, system, temp=0.6):
                 r = requests.post('https://api.groq.com/openai/v1/chat/completions', headers={'Authorization': 'Bearer ' + key}, json=body, timeout=180)
                 if r.status_code == 200:
                     return extract_json(r.json()['choices'][0]['message']['content'])
-                last = f'{r.status_code} {r.text[:150]}'; print('groq', last)
+                last = f'{r.status_code} {r.text[:200]}'; print('groq', last)
+                if r.status_code in (413, 429):
+                    time.sleep(15)
             except Exception as e:
                 last = str(e)[:150]; print('groq try failed', last)
             time.sleep(2)
@@ -594,6 +601,7 @@ def a_find():
         if not GROQ_KEYS:
             raise
         tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
+        print('gemini failed:', str(ge)[:200])
         raw = groq(f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
     moments = clean_moments(raw, total)
     if len(moments) < 1:
@@ -630,6 +638,7 @@ def a_make():
     if cut_section.got and cut_section.got < 720:
         tell(f'ℹ️ YouTube only gave me {cut_section.got}p for this clip, so the picture will be a bit soft.')
     plan = {'movie': os.path.abspath(movie), 'faces': {k: os.path.abspath(v) for k, v in faces.items()}, 'title': m['title'],
+            'movie_title': short_tag_title(clean_movie_title(job['movie'].get('title'))),
             'captions': m['captions'], 'beats': m['beats'], 'fill': 'crop'}
     pj = W / 'plan.json'; pj.write_text(json.dumps(plan))
     out = str(W / 'final.mp4')
@@ -665,6 +674,20 @@ def clean_movie_title(raw):
     if best.isupper() or best.islower():
         best = best.title()
     return best[:80]
+
+
+def short_tag_title(t):
+    """film title for the small red box: keep it short"""
+    t = (t or '').strip()
+    if len(t) > 26:
+        words = t.split()
+        out = ''
+        for w in words:
+            if len((out + ' ' + w).strip()) > 26:
+                break
+            out = (out + ' ' + w).strip()
+        t = out or t[:26]
+    return t.upper()
 
 
 def a_post():

@@ -2,7 +2,7 @@
 """Builds the 9:16 reaction Short.
 top    : reaction man (pictures + code motion) with the hook caption on it
 middle : the real movie clip (own audio)
-bottom : title bar
+bottom : blurred band (YouTube hides it); film title is a red box on the movie
 Usage: assemble_clip.py plan.json out.mp4
 plan.json = {"movie": "clip.mp4", "faces": {"shock":"faces/shock.png", ...}, "title": "...", "hook": "...",
              "captions": [{"t": 0, "text": "..."}, {"t": 14, "text": "..."}],
@@ -83,23 +83,32 @@ def caption_layer(text, font_path, w, h, size=64):
     return lay
 
 
-def title_bar(text, font_path):
-    im = Image.new('RGB', (W, BOT_H), (14, 14, 18))
-    d = ImageDraw.Draw(im)
-    d.rectangle((0, 0, W, 8), fill=(255, 196, 0))
-    size = 62
-    font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
-    lines = wrap_caption(d, text, font, W - 100)
-    while len(lines) > 2 and size > 40:
-        size -= 4; font = ImageFont.truetype(font_path, size); lines = wrap_caption(d, text, font, W - 100)
-    lines = lines[:2]
-    lh = size + 14
-    y = (BOT_H - lh * len(lines)) / 2 + 2
-    for ln in lines:
-        tw = d.textlength(ln, font=font)
-        d.text(((W - tw) / 2, y), ln, font=font, fill=(255, 255, 255))
-        y += lh
-    return im
+def bottom_fill():
+    """not used any more: the bottom band is a blurred copy of the movie (made in ffmpeg)"""
+    return None
+
+
+def movie_tag(text, font_path):
+    """small red box with the film title, drawn on a transparent layer the size of the movie area (top-right corner)"""
+    lay = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
+    text = (text or '').strip()
+    if not text:
+        return lay
+    d = ImageDraw.Draw(lay)
+    size, maxw, padx, pady = 46, 640, 26, 14
+    def fit(sz):
+        return ImageFont.truetype(font_path, sz) if font_path else ImageFont.load_default()
+    font = fit(size)
+    while d.textlength(text, font=font) > maxw and size > 30:
+        size -= 2; font = fit(size)
+    while d.textlength(text, font=font) > maxw and len(text) > 6:
+        text = text[:-2].rstrip() + '\u2026' if not text.endswith('\u2026') else text[:-2].rstrip() + '\u2026'
+    tw = d.textlength(text, font=font)
+    bw, bh = int(tw + padx * 2), int(size + pady * 2 + 4)
+    x1, y0 = W - 36, 34          # right margin 36 px, just under the yellow line
+    d.rounded_rectangle((x1 - bw, y0, x1, y0 + bh), radius=10, fill=(214, 24, 24, 235))
+    d.text((x1 - bw + padx, y0 + pady - 2), text, font=font, fill=(255, 255, 255, 255))
+    return lay
 
 
 def motion(move, age):
@@ -136,7 +145,7 @@ def main(plan_path, out_path):
         if i not in cap_layers:
             cap_layers[i] = caption_layer(caps[i]['text'], font, W, TOP_H)
         return cap_layers[i]
-    bar = np.asarray(title_bar(plan.get('title', ''), font))
+    tag = movie_tag(plan.get('movie_title') or '', font)
 
     n = int(dur * FPS)
     tmp_top = out_path + '.top.mp4'
@@ -158,15 +167,18 @@ def main(plan_path, out_path):
         enc.stdin.write(np.asarray(im.convert('RGB')).tobytes())
     enc.stdin.close(); enc.wait()
 
-    bar_png = out_path + '.bar.png'
-    Image.fromarray(bar).save(bar_png)
+    bar_png = out_path + '.tag.png'
+    tag.save(bar_png)
     # clean-up for soft sources: sharp scaling (lanczos), light noise removal, gentle sharpen. Stronger when the source is small.
     sh = src_height(movie)
     clean = ',hqdn3d=1.6:1.6:6:6,unsharp=5:5:0.9:5:5:0.0' if sh < 540 else (',hqdn3d=1.0:1.0:4:4,unsharp=5:5:0.5:5:5:0.0' if sh < 720 else ',unsharp=5:5:0.35:5:5:0.0')
     print('movie source height', sh, '-> clean-up', clean)
-    fc = (f'[1:v]scale=-2:{MID_H}:flags=lanczos,crop={W}:{MID_H}{clean},setsar=1[mid];' if plan.get('fill', 'crop') == 'crop'
-          else f'[1:v]scale={W}:-2:flags=lanczos,pad={W}:{MID_H}:(ow-iw)/2:(oh-ih)/2:black{clean},setsar=1[mid];')
-    fc += '[0:v][mid]vstack=inputs=2[tm];[tm][2:v]vstack=inputs=2[v]'
+    fc = (f'[1:v]split[m1][m2];[m1]scale=-2:{MID_H}:flags=lanczos,crop={W}:{MID_H}{clean},setsar=1[mc];' if plan.get('fill', 'crop') == 'crop'
+          else f'[1:v]split[m1][m2];[m1]scale={W}:-2:flags=lanczos,pad={W}:{MID_H}:(ow-iw)/2:(oh-ih)/2:black{clean},setsar=1[mc];')
+    # red film-title box on the movie, and a dark blurred band at the bottom (YouTube covers that part with its own text)
+    fc += '[mc][2:v]overlay=0:0:shortest=1[mid];'
+    fc += f'[m2]scale={W}:{BOT_H}:force_original_aspect_ratio=increase,crop={W}:{BOT_H},boxblur=28:3,eq=brightness=-0.22,drawbox=0:0:{W}:8:color=0xFFC400:t=fill,setsar=1[bot];'
+    fc += '[0:v][mid]vstack=inputs=2[tm];[tm][bot]vstack=inputs=2[v]'
     inputs = ['-i', tmp_top, '-i', movie, '-loop', '1', '-framerate', str(FPS), '-t', f'{dur:.3f}', '-i', bar_png]
     amap = ['-map', '1:a'] if has_a else []
     cmd = ['ffmpeg', '-y', '-loglevel', 'error'] + inputs + ['-filter_complex', fc, '-map', '[v]'] + amap + \
