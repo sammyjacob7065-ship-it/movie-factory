@@ -594,7 +594,12 @@ def a_find():
     total = info.get('duration') or 0
     vid = info['id']
     tell(f'🎬 Film: {info["title"]} ({info["channel"]}, {int(total // 60)} min). Reading it to find the 3 best moments...')
-    parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT:\n{tr[:350000]}'}]
+    focus = ''
+    if URL and QUERY:
+        focus = (f'\nTHE OWNER ASKED FOR THIS KIND OF SCENE: "{QUERY}". All 3 moments must be this kind of scene. '
+                 'Look for the scenes that match it best, even if other scenes are more dramatic. If the film has fewer than 3 such scenes, use the closest ones.\n')
+        tell(f'🎯 Looking for: {QUERY}')
+    parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{tr[:350000]}'}]
     try:
         raw = gemini(parts, MOMENT_SYSTEM)
     except Exception as ge:
@@ -602,7 +607,7 @@ def a_find():
             raise
         tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
         print('gemini failed:', str(ge)[:200])
-        raw = groq(f'MOVIE: {info["title"]} ({int(total // 60)} minutes)\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
+        raw = groq(f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
     moments = clean_moments(raw, total)
     if len(moments) < 1:
         raise RuntimeError('The AI did not give usable moments. Try again or send another link.')
