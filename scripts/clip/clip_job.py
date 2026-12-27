@@ -294,11 +294,11 @@ def groq(user_text, system, temp=0.6):
     raise RuntimeError('Groq did not answer: ' + last)
 
 
-MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real Nollywood / African movie clip with a silent man in a suit reacting on top.
+MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real movie clip (Nollywood, African or Hollywood films) with a silent man in a suit reacting on top.
 You are given a movie (transcript with [minutes:seconds] times, or the video itself). Find the 3 BEST moments for the clip.
 A moment is ONE continuous scene of {MIN_LEN} to {MAX_LEN} seconds with a clear start and a strong payoff: a shock, a fight, a betrayal, a reveal, a slap, a confession, a twist.
 The 3 moments must not overlap. Never use the first 3 minutes (intro) or the last 3 minutes (end credits).
-For each moment write, in SIMPLE English a child can read:
+The audience is NIGERIAN. For each moment write, in SIMPLE English a child can read, with a LIGHT Nigerian pidgin flavour in the captions and hook (for example "Omo! See what she just did", "This one don go too far", "Na so??", "Wahala don start"). Never heavy pidgin, never hard words, never insult anyone. The title stays clear plain English with at most one pidgin word:
 - "start" and "end": seconds from the start of the movie (end - start between {MIN_LEN} and {MAX_LEN})
 - "title": short, curious, no spoilers of the very end, under 70 characters
 - "hook": the first caption, a strong question or shock line that matches what happens in the first 10 seconds, under 60 characters
@@ -650,7 +650,7 @@ def a_post():
     if not job or not job.get('made'):
         raise RuntimeError('That video is no longer saved (already posted or skipped).')
     mm = job['made']
-    desc = (f'{mm["hook"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n#nollywood #nigerianmovies #africanmovies #shorts')
+    desc = (f'{mm["hook"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n#moviegist #movieclips #nollywood #hollywood #shorts')
     r = requests.post(YT_URL, headers={'x-api-token': YT_TOKEN, 'Content-Type': 'application/json'},
                       json={'video_url': public_url(f'clips/{JOB}/final.mp4'), 'title': (mm['title'] + ' #shorts')[:100], 'description': desc,
                             'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
