@@ -711,22 +711,51 @@ def a_find():
     parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{tr[:350000]}'}]
     full_text = f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{tr[:350000]}'
     short_text = f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}'
-    raw, errs = None, []
-    try:
-        raw = gemini(parts, MOMENT_SYSTEM)
-    except Exception as ge:
-        errs.append(str(ge)[:200]); print('gemini failed:', errs[-1])
-    if raw is None and GROQ_KEYS:
-        tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
+    errs = []
+    told_backup = {'v': False}
+
+    def ask(extra=''):
+        """one question to the AI chain: Gemini first, then Groq. Returns the raw answer or None."""
+        raw = None
         try:
-            raw = groq(short_text, MOMENT_SYSTEM + ' Answer with one JSON object only.')
-        except Exception as qe:
-            errs.append(str(qe)[:200]); print('groq failed:', errs[-1])
+            raw = gemini([{'text': parts[0]['text'] + extra}], MOMENT_SYSTEM)
+        except Exception as ge:
+            errs.append(str(ge)[:200]); print('gemini failed:', errs[-1])
+        if raw is None and GROQ_KEYS:
+            if not told_backup['v']:
+                tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.'); told_backup['v'] = True
+            try:
+                raw = groq(short_text + extra, MOMENT_SYSTEM + ' Answer with one JSON object only. Give exactly 3 different moments in the list. KEEP EACH MOMENT SHORT IN TEXT: at most 8 captions and at most 14 beats per moment, so all 3 fit in your answer.')
+            except Exception as qe:
+                errs.append(str(qe)[:200]); print('groq failed:', errs[-1])
+        return raw
+
+    raw = ask()
     if raw is None:
         raise RuntimeError('No AI could read the film. ' + ' | '.join(errs) + ('' if GROQ_KEYS else ' (GROQ_KEYS secret is empty.)'))
+    n_raw = len((raw.get('moments') if isinstance(raw, dict) else raw) or [])
     moments = clean_moments(raw, total)
+    print(f'AI gave {n_raw} moments, {len(moments)} usable')
+    all_items = list((raw.get('moments') if isinstance(raw, dict) else raw) or [])
+    for attempt in range(4):
+        if len(moments) >= 3:
+            break
+        need = 3 - len(moments)
+        used = '; '.join(f'{int(m["start"])}-{int(m["end"])} s' for m in moments)
+        extra = (f'\nYou already have {len(moments)} usable moment(s): {used or "none"}. Give {need} MORE moment(s) that do NOT overlap those. '
+                 f'Every moment must be {MIN_LEN} to {MAX_LEN} seconds long. Answer with a list that holds exactly {need} NEW moment(s).\n')
+        raw2 = ask(extra)
+        if raw2 is None:
+            break
+        all_items += list((raw2.get('moments') if isinstance(raw2, dict) else raw2) or [])
+        more = clean_moments({'moments': all_items}, total)
+        print(f'retry {attempt + 1}: asked for {need} more, now {len(more)} usable')
+        if len(more) > len(moments):
+            moments = more
     if len(moments) < 1:
-        raise RuntimeError('The AI did not give usable moments. Try again or send another link.')
+        raise RuntimeError('The AI did not give usable moments. ' + (' | '.join(errs) or '') + ' Try again or send another link.')
+    if len(moments) < 3:
+        tell(f'ℹ️ The AI found only {len(moments)} good moment(s) in this film.')
 
     job = {'id': JOB, 'url': url, 'movie': info, 'moments': moments, 'time': int(time.time())}
     sb_put_json(f'clips/{JOB}/job.json', job)
@@ -798,17 +827,19 @@ def clean_movie_title(raw):
 
 
 def short_tag_title(t):
-    """film title for the small red box: keep it short"""
+    """film title for the small red box: short, no full stop at the end"""
     t = (t or '').strip()
-    if len(t) > 26:
-        words = t.split()
+    m = re.match(r'^(.{4,}?)\.\s+\S', t)          # "A Child Called Stay. Starring ..." -> "A Child Called Stay"
+    if m:
+        t = m.group(1)
+    if len(t) > 24:
         out = ''
-        for w in words:
-            if len((out + ' ' + w).strip()) > 26:
+        for w in t.split():
+            if len((out + ' ' + w).strip()) > 24:
                 break
             out = (out + ' ' + w).strip()
-        t = out or t[:26]
-    return t.upper()
+        t = out or t[:24]
+    return t.strip(' .,-:;|!').upper()
 
 
 def a_post():

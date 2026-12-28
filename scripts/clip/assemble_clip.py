@@ -10,7 +10,7 @@ plan.json = {"movie": "clip.mp4", "faces": {"shock":"faces/shock.png", ...}, "ti
 """
 import sys, os, json, math, subprocess, textwrap, glob
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 W, H = 1080, 1920
 TOP_H, MID_H, BOT_H = 760, 900, 260
@@ -89,25 +89,42 @@ def bottom_fill():
 
 
 def movie_tag(text, font_path):
-    """small red box with the film title, drawn on a transparent layer the size of the movie area (top-right corner)"""
+    """film title: rounded pill, black-to-red fade, thin white outline, soft shadow. Top-right of the movie area, pulled in from the edge."""
     lay = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
     text = (text or '').strip()
     if not text:
         return lay
     d = ImageDraw.Draw(lay)
-    size, maxw, padx, pady = 46, 640, 26, 14
+    size, maxw, padx, pady = 40, 600, 28, 14
     def fit(sz):
         return ImageFont.truetype(font_path, sz) if font_path else ImageFont.load_default()
     font = fit(size)
-    while d.textlength(text, font=font) > maxw and size > 30:
+    while d.textlength(text, font=font) > maxw and size > 28:
         size -= 2; font = fit(size)
     while d.textlength(text, font=font) > maxw and len(text) > 6:
-        text = text[:-2].rstrip() + '\u2026' if not text.endswith('\u2026') else text[:-2].rstrip() + '\u2026'
+        text = text[:-2].rstrip()
     tw = d.textlength(text, font=font)
-    bw, bh = int(tw + padx * 2), int(size + pady * 2 + 4)
-    x1, y0 = W - 36, 34          # right margin 36 px, just under the yellow line
-    d.rounded_rectangle((x1 - bw, y0, x1, y0 + bh), radius=10, fill=(214, 24, 24, 235))
-    d.text((x1 - bw + padx, y0 + pady - 2), text, font=font, fill=(255, 255, 255, 255))
+    bw, bh = int(tw + padx * 2), int(size + pady * 2 + 6)
+    x1, y0 = W - 130, 30                      # 130 px from the right edge (phones crop the sides), just under the yellow line
+    x0, y1 = x1 - bw, y0 + bh
+    shadow = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle((x0 + 4, y0 + 8, x1 + 4, y1 + 8), radius=bh // 2, fill=(0, 0, 0, 150))
+    lay = Image.alpha_composite(lay, shadow.filter(ImageFilter.GaussianBlur(7)))
+    grad = Image.new('RGBA', (bw, bh))
+    gp = grad.load()
+    for xx in range(bw):
+        t = xx / max(1, bw - 1)
+        col = (int(20 + (214 - 20) * t), int(20 + (24 - 20) * t), int(22 + (24 - 22) * t), 255)
+        for yy in range(bh):
+            gp[xx, yy] = col
+    mask = Image.new('L', (bw, bh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, bw - 1, bh - 1), radius=bh // 2, fill=255)
+    box = Image.new('RGBA', (bw, bh), (0, 0, 0, 0))
+    box.paste(grad, (0, 0), mask)
+    bd = ImageDraw.Draw(box)
+    bd.rounded_rectangle((1, 1, bw - 2, bh - 2), radius=bh // 2, outline=(255, 255, 255, 235), width=3)
+    bd.text((padx, pady - 2), text, font=font, fill=(255, 255, 255, 255))
+    lay.alpha_composite(box, (x0, y0))
     return lay
 
 
