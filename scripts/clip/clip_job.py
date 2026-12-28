@@ -306,27 +306,112 @@ def shrink_transcript(tr, max_chars=12000):
     return txt
 
 
+_GRM = {'list': None}
+
+
+def groq_models():
+    """Groq switches models off from time to time. Ask Groq which chat models exist today; the configured one goes first if it still exists."""
+    if _GRM['list'] is not None:
+        return _GRM['list']
+    ids = []
+    try:
+        r = requests.get('https://api.groq.com/openai/v1/models', headers={'Authorization': 'Bearer ' + GROQ_KEYS[0]}, timeout=30)
+        if r.status_code == 200:
+            ids = [m.get('id', '') for m in r.json().get('data', []) if m.get('active', True)]
+        else:
+            print('groq model list failed', r.status_code, r.text[:150])
+    except Exception as e:
+        print('groq model list failed', str(e)[:100])
+    bad = ('whisper', 'guard', 'tts', 'playai', 'compound', 'embed', 'distil', 'vision', 'safeguard', 'orpheus')
+    ids = [i for i in ids if i and not any(x in i.lower() for x in bad)]
+    prefs = ('gpt-oss-120b', 'llama-3.3-70b', 'llama-4', 'qwen', 'kimi', 'llama')
+    ranked = []
+    for p in prefs:
+        for i in sorted(ids):
+            if p in i.lower() and i not in ranked:
+                ranked.append(i)
+    out = ([GROQ_MODEL] if (GROQ_MODEL in ids or not ids) else []) + [i for i in ranked if i != GROQ_MODEL][:3]
+    print('groq models to try:', out)
+    _GRM['list'] = out or [GROQ_MODEL]
+    return _GRM['list']
+
+
 def groq(user_text, system, temp=0.6):
     if not GROQ_KEYS:
         raise RuntimeError('No GROQ_KEYS secret (fallback AI).')
-    body = {'model': GROQ_MODEL, 'temperature': temp, 'max_tokens': 3000, 'response_format': {'type': 'json_object'},
-            'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_text}]}
     last = ''
-    for rnd in range(3):
-        for _ in range(len(GROQ_KEYS)):
-            key = GROQ_KEYS[_GQ['n'] % len(GROQ_KEYS)]; _GQ['n'] += 1
-            try:
-                r = requests.post('https://api.groq.com/openai/v1/chat/completions', headers={'Authorization': 'Bearer ' + key}, json=body, timeout=180)
-                if r.status_code == 200:
-                    return extract_json(r.json()['choices'][0]['message']['content'])
-                last = f'{r.status_code} {r.text[:200]}'; print('groq', last)
-                if r.status_code in (413, 429):
-                    time.sleep(15)
-            except Exception as e:
-                last = str(e)[:150]; print('groq try failed', last)
-            time.sleep(2)
-        time.sleep(8 * (rnd + 1))
+    for model in groq_models():
+        body = {'model': model, 'temperature': temp, 'max_tokens': 3000, 'response_format': {'type': 'json_object'},
+                'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_text}]}
+        for rnd in range(2):
+            gone = False
+            for _ in range(len(GROQ_KEYS)):
+                key = GROQ_KEYS[_GQ['n'] % len(GROQ_KEYS)]; _GQ['n'] += 1
+                try:
+                    r = requests.post('https://api.groq.com/openai/v1/chat/completions', headers={'Authorization': 'Bearer ' + key}, json=body, timeout=180)
+                    if r.status_code == 200:
+                        return extract_json(r.json()['choices'][0]['message']['content'])
+                    last = f'{model} {r.status_code} {r.text[:200]}'; print('groq', last)
+                    if r.status_code in (404, 400) and 'response_format' in r.text:
+                        body.pop('response_format', None); continue
+                    if r.status_code in (404, 400):
+                        gone = True; break      # this model is not usable: next model
+                    if r.status_code in (413, 429):
+                        time.sleep(15)
+                except Exception as e:
+                    last = str(e)[:150]; print('groq try failed', last)
+                time.sleep(2)
+            if gone:
+                break
+            time.sleep(8 * (rnd + 1))
     raise RuntimeError('Groq did not answer: ' + last)
+
+
+def mistral_models():
+    """the '-latest' names always point to a live model; also ask Mistral what exists today, in case a name is switched off"""
+    base = ['mistral-small-latest', 'mistral-large-latest']
+    try:
+        r = requests.get('https://api.mistral.ai/v1/models', headers={'Authorization': 'Bearer ' + MISTRAL_KEYS[0]}, timeout=30)
+        if r.status_code == 200:
+            ids = [m.get('id', '') for m in r.json().get('data', [])]
+            extra = [i for i in ids if i.endswith('-latest') and 'small' in i or i.endswith('-latest') and 'medium' in i]
+            base = [b for b in base if b in ids or not ids] + [e for e in extra if e not in base]
+        else:
+            print('mistral model list failed', r.status_code)
+    except Exception as e:
+        print('mistral model list failed', str(e)[:100])
+    print('mistral models to try:', base)
+    return base or ['mistral-small-latest']
+
+
+def mistral(user_text, system, temp=0.6):
+    """third backup AI (free account at console.mistral.ai). Reads long text, so it gets the full subtitles."""
+    if not MISTRAL_KEYS:
+        raise RuntimeError('No MISTRAL_KEYS secret.')
+    last = ''
+    for model in mistral_models():
+        body = {'model': model, 'temperature': temp, 'response_format': {'type': 'json_object'},
+                'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_text}]}
+        for rnd in range(2):
+            for _ in range(len(MISTRAL_KEYS)):
+                key = MISTRAL_KEYS[_MN['n'] % len(MISTRAL_KEYS)]; _MN['n'] += 1
+                try:
+                    r = requests.post('https://api.mistral.ai/v1/chat/completions', headers={'Authorization': 'Bearer ' + key}, json=body, timeout=180)
+                    if r.status_code == 200:
+                        return extract_json(r.json()['choices'][0]['message']['content'])
+                    last = f'{model} {r.status_code} {r.text[:200]}'; print('mistral', last)
+                    if r.status_code in (404, 400):
+                        break
+                    if r.status_code == 429:
+                        time.sleep(10)
+                except Exception as e:
+                    last = str(e)[:150]; print('mistral try failed', last)
+                time.sleep(2)
+            time.sleep(5 * (rnd + 1))
+    raise RuntimeError('Mistral did not answer: ' + last)
+
+
+_MN = {'n': 0}
 
 
 MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real movie clip (Nollywood, African or Hollywood films) with a silent man in a suit reacting on top.
@@ -433,6 +518,7 @@ def small_preview(src, dest):
 # SAFETY NET: if a picture is still missing when you pick a moment, this script makes it itself with the Agnes keys (secret AGNES_KEYS), so a
 # problem in n8n never blocks a video and can be fixed here on GitHub.
 GROQ_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('GROQ_KEYS', '')) if k]
+MISTRAL_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('MISTRAL_KEYS', '')) if k]
 GROQ_MODEL = clean(os.environ.get('GROQ_MODEL')) or 'llama-3.3-70b-versatile'
 AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
 AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
@@ -628,14 +714,27 @@ def a_find():
                  'Look for the scenes that match it best, even if other scenes are more dramatic. If the film has fewer than 3 such scenes, use the closest ones.\n')
         tell(f'🎯 Looking for: {QUERY}')
     parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{tr[:350000]}'}]
+    full_text = f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{tr[:350000]}'
+    short_text = f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}'
+    raw, errs = None, []
     try:
         raw = gemini(parts, MOMENT_SYSTEM)
     except Exception as ge:
-        if not GROQ_KEYS:
-            raise RuntimeError(str(ge)[:300] + ' | The backup AI (Groq) also could not start because the GROQ_KEYS secret is empty or missing in GitHub (Settings > Secrets and variables > Actions).')
-        tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
-        print('gemini failed:', str(ge)[:200])
-        raw = groq(f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
+        errs.append(str(ge)[:200]); print('gemini failed:', errs[-1])
+    if raw is None and MISTRAL_KEYS:
+        tell('ℹ️ Gemini is busy, so I let Mistral (backup AI) pick the moments from the subtitles.')
+        try:
+            raw = mistral(f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{shrink_transcript(tr, 100000)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
+        except Exception as me:
+            errs.append(str(me)[:200]); print('mistral failed:', errs[-1])
+    if raw is None and GROQ_KEYS:
+        tell('ℹ️ Letting Groq (backup AI) pick the moments from the subtitles.')
+        try:
+            raw = groq(short_text, MOMENT_SYSTEM + ' Answer with one JSON object only.')
+        except Exception as qe:
+            errs.append(str(qe)[:200]); print('groq failed:', errs[-1])
+    if raw is None:
+        raise RuntimeError('No AI could read the film. ' + ' | '.join(errs) + ('' if GROQ_KEYS else ' (GROQ_KEYS secret is empty.)'))
     moments = clean_moments(raw, total)
     if len(moments) < 1:
         raise RuntimeError('The AI did not give usable moments. Try again or send another link.')
