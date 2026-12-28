@@ -473,6 +473,111 @@ def clean_moments(raw, total):
     return out
 
 
+# ------------------------------------------------------------------ Groq reads the film in pieces
+def _ts(line):
+    m = re.match(r'\[(\d+):(\d{2})\]', line)
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def split_transcript(tr, max_chars=9000, overlap=10):
+    """cut the subtitles into parts that fit Groq; each part starts a little before the last one ended, so a scene is never cut in half"""
+    lines = [ln for ln in tr.splitlines() if ln.strip()]
+    parts, cur, size = [], [], 0
+    for ln in lines:
+        cur.append(ln); size += len(ln) + 1
+        if size >= max_chars:
+            parts.append(cur); cur = cur[-overlap:]; size = sum(len(x) + 1 for x in cur)
+    if len(cur) > overlap or not parts:
+        parts.append(cur)
+    out = []
+    for p in parts:
+        a = next((t for t in (_ts(x) for x in p) if t is not None), 0)
+        b = next((t for t in (_ts(x) for x in reversed(p)) if t is not None), a)
+        out.append((a, b, '\n'.join(p)))
+    return out
+
+
+_MAP = {'cands': None}
+
+
+def groq_in_pieces(tr, title, total, request, exclude=()):
+    """map-reduce for the backup AI: 1) look at every part of the film and note the best scenes, 2) choose the best 3, 3) write the details of each one"""
+    want = request.strip() or 'the most gripping, emotional or shocking scenes'
+    if _MAP['cands'] is None:
+        parts = split_transcript(tr)
+        print(f'groq: reading the film in {len(parts)} pieces')
+        cands = []
+        sys1 = (f'You scan ONE PART of a movie transcript for a Shorts editor. The editor wants: "{want}". '
+                f'Find up to 2 scenes in THIS part that match what the editor wants. A scene is one continuous stretch of {MIN_LEN} to {MAX_LEN} seconds. '
+                'Use the [minutes:seconds] times and give "start" and "end" in SECONDS from the start of the movie. '
+                '"score" is 1 to 10 for how well the scene matches what the editor wants (be strict: 8 or more only if it really matches). '
+                'If nothing in this part matches, return an empty list. Answer with JSON only: {"scenes":[{"start":0,"end":0,"score":0,"title":"","summary":"one short line"}]}')
+        for k, (a, b, text) in enumerate(parts, 1):
+            try:
+                r = groq(f'FILM: {title}\nPART {k} of {len(parts)} (from {a // 60}:{a % 60:02d} to {b // 60}:{b % 60:02d})\n{text}', sys1, temp=0.3)
+                for sc in (r.get('scenes') if isinstance(r, dict) else r) or []:
+                    try:
+                        st, en, sco = float(sc['start']), float(sc['end']), float(sc.get('score', 5))
+                    except Exception:
+                        continue
+                    if en - st < 40 or st < a - 30 or en > b + 30:
+                        continue
+                    cands.append({'start': st, 'end': en, 'score': sco, 'title': str(sc.get('title') or '')[:80], 'summary': str(sc.get('summary') or '')[:140]})
+            except Exception as e:
+                print(f'groq piece {k} failed:', why(e)[:200])
+            time.sleep(12)          # stay under Groq's per-minute limit
+        _MAP['cands'] = cands
+        print(f'groq: {len(cands)} candidate scenes')
+    cands = [c for c in _MAP['cands'] if not any(not (c['end'] <= x[0] or c['start'] >= x[1]) for x in exclude)]
+    if not cands:
+        raise RuntimeError('Groq found no matching scene in any piece of the film.')
+    cands.sort(key=lambda c: -c['score'])
+    top = cands[:14]
+    picked = []
+    try:
+        listing = '\n'.join(f'{i}: {int(c["start"] // 60)}:{int(c["start"] % 60):02d}-{int(c["end"] // 60)}:{int(c["end"] % 60):02d} score {c["score"]:.0f} | {c["title"]} | {c["summary"]}' for i, c in enumerate(top))
+        r = groq(f'The editor wants: "{want}".\nCandidate scenes:\n{listing}\nPick the 3 that match best. They must be different scenes and should not overlap. Answer with JSON only: {{"pick":[ids]}}',
+                 'You choose scenes for a Shorts editor.', temp=0.2)
+        for i in (r.get('pick') if isinstance(r, dict) else r) or []:
+            try:
+                c = top[int(i)]
+            except Exception:
+                continue
+            if c not in picked and not any(not (c['end'] <= p['start'] or c['start'] >= p['end']) for p in picked):
+                picked.append(c)
+    except Exception as e:
+        print('groq pick failed:', why(e)[:200])
+    for c in top:                      # fill up with the best scores if the AI picked less than 3
+        if len(picked) >= 3:
+            break
+        if c not in picked and not any(not (c['end'] <= p['start'] or c['start'] >= p['end']) for p in picked):
+            picked.append(c)
+    picked = picked[:3]
+    lines = [ln for ln in tr.splitlines() if ln.strip()]
+    items = []
+    for c in picked:
+        st, en = c['start'], c['end']
+        if en - st < MIN_LEN:
+            en = st + MIN_LEN
+        if en - st > MAX_LEN:
+            en = st + MAX_LEN
+        seg = '\n'.join(ln for ln in lines if (_ts(ln) is not None and st - 15 <= _ts(ln) <= en + 15))
+        sysd = (MOMENT_SYSTEM.replace('Find the 3 BEST moments for the clip.', 'Write the details of ONE moment that is already chosen.')
+                + f' Give exactly ONE moment in the list. Its "start" is {int(st)} and its "end" is {int(en)} (seconds from the start of the movie). '
+                'KEEP THE TEXT SHORT: at most 8 captions and at most 14 beats. The editor wanted: "' + want + '".')
+        try:
+            r = groq(f'FILM: {title}\nCHOSEN SCENE {int(st)}-{int(en)} seconds. Subtitles:\n{seg[:9000]}', sysd, temp=0.6)
+            got = (r.get('moments') if isinstance(r, dict) else r) or []
+            m = got[0] if got else {}
+        except Exception as e:
+            print('groq detail failed:', why(e)[:200]); m = {}
+        m['start'], m['end'] = st, en
+        m.setdefault('title', c['title'] or 'Nollywood moment')
+        items.append(m)
+        time.sleep(8)
+    return {'moments': items}
+
+
 # ------------------------------------------------------------------ download
 def cut_section(url, start, end, dest, height=720):
     """download only start..end of the movie. Tries the wanted quality first, then lower ones, and remembers what it got."""
@@ -714,20 +819,26 @@ def a_find():
     errs = []
     told_backup = {'v': False}
 
-    def ask(extra=''):
-        """one question to the AI chain: Gemini first, then Groq. Returns the raw answer or None."""
+    def ask(extra='', patient=240, exclude=()):
+        """Gemini first (retried patiently: its 'busy' usually clears in a minute or two), then Groq reading the film in pieces."""
         raw = None
-        try:
-            raw = gemini([{'text': parts[0]['text'] + extra}], MOMENT_SYSTEM)
-        except Exception as ge:
-            errs.append(str(ge)[:200]); print('gemini failed:', errs[-1])
+        t_end = time.time() + patient
+        while True:
+            try:
+                raw = gemini([{'text': parts[0]['text'] + extra}], MOMENT_SYSTEM)
+                break
+            except Exception as ge:
+                errs.append(str(ge)[:200]); print('gemini failed:', errs[-1])
+            if time.time() + 30 > t_end:
+                break
+            time.sleep(30)
         if raw is None and GROQ_KEYS:
             if not told_backup['v']:
-                tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.'); told_backup['v'] = True
+                tell('ℹ️ Gemini is busy, so I let Groq (backup AI) read the film in pieces to find the moments.'); told_backup['v'] = True
             try:
-                raw = groq(short_text + extra, MOMENT_SYSTEM + ' Answer with one JSON object only. Give exactly 3 different moments in the list. KEEP EACH MOMENT SHORT IN TEXT: at most 8 captions and at most 14 beats per moment, so all 3 fit in your answer.')
+                raw = groq_in_pieces(tr, info['title'], total, QUERY if (URL and QUERY) else '', exclude)
             except Exception as qe:
-                errs.append(str(qe)[:200]); print('groq failed:', errs[-1])
+                errs.append(why(qe)[:300]); print('groq failed:', errs[-1])
         return raw
 
     raw = ask()
@@ -744,7 +855,7 @@ def a_find():
         used = '; '.join(f'{int(m["start"])}-{int(m["end"])} s' for m in moments)
         extra = (f'\nYou already have {len(moments)} usable moment(s): {used or "none"}. Give {need} MORE moment(s) that do NOT overlap those. '
                  f'Every moment must be {MIN_LEN} to {MAX_LEN} seconds long. Answer with a list that holds exactly {need} NEW moment(s).\n')
-        raw2 = ask(extra)
+        raw2 = ask(extra, patient=60, exclude=[(m['start'], m['end']) for m in moments])
         if raw2 is None:
             break
         all_items += list((raw2.get('moments') if isinstance(raw2, dict) else raw2) or [])
@@ -775,6 +886,31 @@ def a_find():
     tell('Which moment should I make into the Short?', btn)
 
 
+def fit_size(path, limit_mb=44):
+    """Supabase free storage refuses files over 50 MB. If the video is bigger than the limit, re-encode it to fit
+    (a smaller picture size gives better quality for the same bytes)."""
+    limit = limit_mb * 1024 * 1024
+    size = os.path.getsize(path)
+    if size <= limit:
+        return path
+    pr = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path], capture_output=True, text=True)
+    dur = max(1.0, float((pr.stdout or '0').strip() or 0))
+    total_bps = limit * 8 / dur * 0.96
+    vbps = int(total_bps - 128000)
+    small = path[:-4] + '_small.mp4'
+    vf = 'scale=720:1280:flags=lanczos' if vbps < 2800000 else 'scale=1080:1920:flags=lanczos'
+    print(f'video is {size // 1048576} MB, shrinking to about {limit_mb} MB ({vbps // 1000} kbps, {vf})')
+    run_cmd(['ffmpeg', '-y', '-loglevel', 'error', '-i', path, '-vf', vf, '-c:v', 'libx264', '-preset', 'medium',
+             '-b:v', str(vbps), '-maxrate', str(int(vbps * 1.25)), '-bufsize', str(vbps * 2),
+             '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', small], timeout=1800)
+    if os.path.getsize(small) > limit * 1.06:       # still too big: one more, tighter pass
+        vb2 = int(vbps * 0.8)
+        run_cmd(['ffmpeg', '-y', '-loglevel', 'error', '-i', path, '-vf', 'scale=720:1280:flags=lanczos', '-c:v', 'libx264', '-preset', 'medium',
+                 '-b:v', str(vb2), '-maxrate', str(int(vb2 * 1.25)), '-bufsize', str(vb2 * 2), '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', small], timeout=1800)
+    print(f'now {os.path.getsize(small) // 1048576} MB')
+    return small
+
+
 def a_make():
     job = sb_json(f'clips/{JOB}/job.json')
     if not job:
@@ -793,6 +929,7 @@ def a_make():
     pj = W / 'plan.json'; pj.write_text(json.dumps(plan))
     out = str(W / 'final.mp4')
     run_cmd([sys.executable, str(HERE / 'assemble_clip.py'), str(pj), out], timeout=2400)
+    out = fit_size(out)
     size = os.path.getsize(out)
     sb_put_file(f'clips/{JOB}/final.mp4', out, 'video/mp4')
     job['made'] = {'pick': PICK, 'title': m['title'], 'hook': m['hook'], 'movie_title': job['movie']['title']}
