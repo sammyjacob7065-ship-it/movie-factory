@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 W, H = 1080, 1920
-TOP_H, MID_H, BOT_H = 760, 900, 260
+TOP_H, MID_H, BOT_H = 580, 1020, 320
 FPS = 30
 
 
@@ -67,18 +67,18 @@ def wrap_caption(draw, text, font, maxw):
     return lines
 
 
-def caption_layer(text, font_path, w, h, size=64):
+def caption_layer(text, font_path, w, h, size=56):
     """transparent layer with big white text, black outline, bottom of the top strip"""
     lay = Image.new('RGBA', (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(lay)
     font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
     lines = wrap_caption(d, text.upper(), font, w - 120)[:3]
     lh = size + 12
-    y = h - 40 - lh * len(lines)
+    y = h - 30 - lh * len(lines)
     for ln in lines:
         tw = d.textlength(ln, font=font)
         x = (w - tw) / 2
-        d.text((x, y), ln, font=font, fill=(255, 255, 255, 255), stroke_width=7, stroke_fill=(0, 0, 0, 255))
+        d.text((x, y), ln, font=font, fill=(255, 255, 255, 255), stroke_width=6, stroke_fill=(0, 0, 0, 255))
         y += lh
     return lay
 
@@ -89,13 +89,14 @@ def bottom_fill():
 
 
 def movie_tag(text, font_path):
-    """film title: rounded pill, black-to-red fade, thin white outline, soft shadow. Top-right of the movie area, pulled in from the edge."""
+    """film title: white rounded box with a red outline and bold black text (like the Canva sample), soft shadow.
+    Top-right of the movie area, pulled in from the edge."""
     lay = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
     text = (text or '').strip()
     if not text:
         return lay
     d = ImageDraw.Draw(lay)
-    size, maxw, padx, pady = 40, 600, 28, 14
+    size, maxw, padx, pady = 40, 600, 30, 14
     def fit(sz):
         return ImageFont.truetype(font_path, sz) if font_path else ImageFont.load_default()
     font = fit(size)
@@ -104,27 +105,15 @@ def movie_tag(text, font_path):
     while d.textlength(text, font=font) > maxw and len(text) > 6:
         text = text[:-2].rstrip()
     tw = d.textlength(text, font=font)
-    bw, bh = int(tw + padx * 2), int(size + pady * 2 + 6)
-    x1, y0 = W - 130, 30                      # 130 px from the right edge (phones crop the sides), just under the yellow line
+    bw, bh = int(tw + padx * 2), int(size + pady * 2 + 4)
+    x1, y0 = W - 120, 28
     x0, y1 = x1 - bw, y0 + bh
     shadow = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).rounded_rectangle((x0 + 4, y0 + 8, x1 + 4, y1 + 8), radius=bh // 2, fill=(0, 0, 0, 150))
-    lay = Image.alpha_composite(lay, shadow.filter(ImageFilter.GaussianBlur(7)))
-    grad = Image.new('RGBA', (bw, bh))
-    gp = grad.load()
-    for xx in range(bw):
-        t = xx / max(1, bw - 1)
-        col = (int(20 + (214 - 20) * t), int(20 + (24 - 20) * t), int(22 + (24 - 22) * t), 255)
-        for yy in range(bh):
-            gp[xx, yy] = col
-    mask = Image.new('L', (bw, bh), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, bw - 1, bh - 1), radius=bh // 2, fill=255)
-    box = Image.new('RGBA', (bw, bh), (0, 0, 0, 0))
-    box.paste(grad, (0, 0), mask)
-    bd = ImageDraw.Draw(box)
-    bd.rounded_rectangle((1, 1, bw - 2, bh - 2), radius=bh // 2, outline=(255, 255, 255, 235), width=3)
-    bd.text((padx, pady - 2), text, font=font, fill=(255, 255, 255, 255))
-    lay.alpha_composite(box, (x0, y0))
+    ImageDraw.Draw(shadow).rounded_rectangle((x0 + 3, y0 + 7, x1 + 3, y1 + 7), radius=20, fill=(0, 0, 0, 130))
+    lay = Image.alpha_composite(lay, shadow.filter(ImageFilter.GaussianBlur(6)))
+    d = ImageDraw.Draw(lay)
+    d.rounded_rectangle((x0, y0, x1, y1), radius=20, fill=(255, 255, 255, 255), outline=(230, 30, 40, 255), width=5)
+    d.text((x0 + padx, y0 + pady - 3), text, font=font, fill=(0, 0, 0, 255))
     return lay
 
 
@@ -177,7 +166,7 @@ def main(plan_path, out_path):
             bi += 1
         b = beats[bi]
         z, dx, dy = motion(b.get('move', 'none'), t - b['t'])
-        im = cover(faces.get(b.get('face'), faces[default_face]), W, TOP_H, z, dx, dy).convert('RGBA')
+        im = cover(faces.get(b.get('face'), faces[default_face]), W, TOP_H, z, dx, dy + 40).convert('RGBA')   # +40: keep the head high so the caption sits below the chin
         # soft dark gradient under the caption is baked by the caption outline; keep it simple and sharp
         im.alpha_composite(cap_at(t))
         ImageDraw.Draw(im).rectangle((0, TOP_H - 8, W, TOP_H), fill=(255, 196, 0, 255))   # thin yellow line between the reaction man and the movie
