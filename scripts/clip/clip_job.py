@@ -106,8 +106,49 @@ def public_url(path):
 # ------------------------------------------------------------------ yt-dlp
 def ytdlp(args, timeout=900):
     cmd = ['yt-dlp', '--no-warnings'] + (['--cookies', COOKIES] if COOKIES and os.path.exists(COOKIES) else []) + args
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as te:
+        tail = ''
+        try:
+            tail = (te.stderr.decode('utf-8', 'ignore') if isinstance(te.stderr, bytes) else (te.stderr or ''))[-400:]
+        except Exception:
+            pass
+        return 124, '', f'ERROR: TIMEOUT yt-dlp ran more than {timeout} seconds and was stopped. {tail}'
     return r.returncode, (r.stdout or ''), (r.stderr or '')
+
+
+def run_cmd(cmd, timeout=1800):
+    """run a program; if it fails, raise an error that carries the program's own error text (not just 'exit status 1')"""
+    if os.path.basename(cmd[0]) == 'ffmpeg' and '-hide_banner' not in cmd:
+        cmd = [cmd[0], '-hide_banner'] + list(cmd[1:])
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f'{os.path.basename(cmd[0])} failed (code {r.returncode}): ' + ((r.stderr or r.stdout or '').strip()[-700:] or 'no error text'))
+    return r
+
+
+def why(e):
+    """the real reason for any error, with the place in the code where it happened"""
+    import traceback
+    msg = str(e)
+    if isinstance(e, subprocess.CalledProcessError):
+        msg = f'{os.path.basename(str(e.cmd[0]))} failed (code {e.returncode}): ' + str(e.stderr or e.output or '')[-500:]
+    elif isinstance(e, subprocess.TimeoutExpired):
+        msg = f'{os.path.basename(str(e.cmd[0]))} ran more than {e.timeout} seconds and was stopped'
+    try:
+        tb = traceback.extract_tb(e.__traceback__)
+        where = f' [at {tb[-1].name}, line {tb[-1].lineno}]' if tb else ''
+    except Exception:
+        where = ''
+    return f'{type(e).__name__}: {msg.strip()[-800:]}{where}'
+
+
+def run_link():
+    try:
+        return f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+    except Exception:
+        return ''
 
 
 def explain_ytdlp(err):
@@ -207,7 +248,7 @@ def whisper_transcript(url, vid, minutes):
     if not fs:
         print('audio download failed', explain_ytdlp(err)); return None
     wav = str(d / 'film.wav')
-    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', fs[0], '-ac', '1', '-ar', '16000', wav], check=True)
+    run_cmd(['ffmpeg', '-y', '-loglevel', 'error', '-i', fs[0], '-ac', '1', '-ar', '16000', wav])
     model = WhisperModel(clean(os.environ.get('WHISPER_MODEL')) or 'base', device='cpu', compute_type='int8')
     rows, t0 = {}, time.time()
     segs, _ = model.transcribe(wav, language='en', vad_filter=True, beam_size=1)
@@ -367,53 +408,6 @@ def groq(user_text, system, temp=0.6):
     raise RuntimeError('Groq did not answer: ' + last)
 
 
-def mistral_models():
-    """the '-latest' names always point to a live model; also ask Mistral what exists today, in case a name is switched off"""
-    base = ['mistral-small-latest', 'mistral-large-latest']
-    try:
-        r = requests.get('https://api.mistral.ai/v1/models', headers={'Authorization': 'Bearer ' + MISTRAL_KEYS[0]}, timeout=30)
-        if r.status_code == 200:
-            ids = [m.get('id', '') for m in r.json().get('data', [])]
-            extra = [i for i in ids if i.endswith('-latest') and 'small' in i or i.endswith('-latest') and 'medium' in i]
-            base = [b for b in base if b in ids or not ids] + [e for e in extra if e not in base]
-        else:
-            print('mistral model list failed', r.status_code)
-    except Exception as e:
-        print('mistral model list failed', str(e)[:100])
-    print('mistral models to try:', base)
-    return base or ['mistral-small-latest']
-
-
-def mistral(user_text, system, temp=0.6):
-    """third backup AI (free account at console.mistral.ai). Reads long text, so it gets the full subtitles."""
-    if not MISTRAL_KEYS:
-        raise RuntimeError('No MISTRAL_KEYS secret.')
-    last = ''
-    for model in mistral_models():
-        body = {'model': model, 'temperature': temp, 'response_format': {'type': 'json_object'},
-                'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_text}]}
-        for rnd in range(2):
-            for _ in range(len(MISTRAL_KEYS)):
-                key = MISTRAL_KEYS[_MN['n'] % len(MISTRAL_KEYS)]; _MN['n'] += 1
-                try:
-                    r = requests.post('https://api.mistral.ai/v1/chat/completions', headers={'Authorization': 'Bearer ' + key}, json=body, timeout=180)
-                    if r.status_code == 200:
-                        return extract_json(r.json()['choices'][0]['message']['content'])
-                    last = f'{model} {r.status_code} {r.text[:200]}'; print('mistral', last)
-                    if r.status_code in (404, 400):
-                        break
-                    if r.status_code == 429:
-                        time.sleep(10)
-                except Exception as e:
-                    last = str(e)[:150]; print('mistral try failed', last)
-                time.sleep(2)
-            time.sleep(5 * (rnd + 1))
-    raise RuntimeError('Mistral did not answer: ' + last)
-
-
-_MN = {'n': 0}
-
-
 MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real movie clip (Nollywood, African or Hollywood films) with a silent man in a suit reacting on top.
 You are given a movie (transcript with [minutes:seconds] times, or the video itself). Find the 3 BEST moments for the clip.
 A moment is ONE continuous scene of {MIN_LEN} to {MAX_LEN} seconds with a clear start and a strong payoff: a shock, a fight, a betrayal, a reveal, a slap, a confession, a twist.
@@ -488,18 +482,20 @@ def cut_section(url, start, end, dest, height=720):
         if h <= height and h not in ladder:
             ladder.append(h)
     errs = []
-    for h in ladder:
+    tries = [(h, True) for h in ladder] + [(ladder[-1], False)]   # last try: no forced keyframes (faster, cuts on the nearest keyframe)
+    for h, force in tries:
         for f in glob.glob(dest + '.*'):
             os.remove(f)
         fmt = f'bv*[height<={h}]+ba/b[height<={h}]/b[height<={h}]' if h > 360 else f'bv*[height<={h}]+ba/b[height<={h}]/best[height<={h}]/best'
-        rc, out, err = ytdlp(['--no-playlist', '--download-sections', sec, '--force-keyframes-at-cuts', '--merge-output-format', 'mp4',
-                              '-f', fmt, '-o', dest + '.%(ext)s', url], timeout=1500)
+        args = ['--no-playlist', '--download-sections', sec] + (['--force-keyframes-at-cuts'] if force else []) + \
+               ['--merge-output-format', 'mp4', '-f', fmt, '-o', dest + '.%(ext)s', url]
+        rc, out, err = ytdlp(args, timeout=420)
         fs = [f for f in glob.glob(dest + '.*') if not f.endswith('.part')]
         print(f'cut {sec} at <= {h}p: rc={rc} files={fs}\n{(err or "")[-600:]}')
         if fs and rc == 0:
             cut_section.got = h
             return fs[0]
-        errs.append(f'{h}p: {explain_ytdlp(err)}')
+        errs.append(f'{h}p{"" if force else " no-keyframes"}: {explain_ytdlp(err)}')
     raise RuntimeError('Could not download the clip. ' + ' || '.join(errs)[-700:])
 
 
@@ -508,8 +504,8 @@ cut_section.got = None
 
 def small_preview(src, dest):
     """about 360p so it fits Telegram's 50 MB limit"""
-    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', src, '-vf', 'scale=-2:360', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30',
-                    '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', dest], check=True)
+    run_cmd(['ffmpeg', '-y', '-loglevel', 'error', '-i', src, '-vf', 'scale=-2:360', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30',
+             '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', dest])
     return dest
 
 
@@ -518,7 +514,6 @@ def small_preview(src, dest):
 # SAFETY NET: if a picture is still missing when you pick a moment, this script makes it itself with the Agnes keys (secret AGNES_KEYS), so a
 # problem in n8n never blocks a video and can be fixed here on GitHub.
 GROQ_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('GROQ_KEYS', '')) if k]
-MISTRAL_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('MISTRAL_KEYS', '')) if k]
 GROQ_MODEL = clean(os.environ.get('GROQ_MODEL')) or 'llama-3.3-70b-versatile'
 AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
 AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
@@ -721,14 +716,8 @@ def a_find():
         raw = gemini(parts, MOMENT_SYSTEM)
     except Exception as ge:
         errs.append(str(ge)[:200]); print('gemini failed:', errs[-1])
-    if raw is None and MISTRAL_KEYS:
-        tell('ℹ️ Gemini is busy, so I let Mistral (backup AI) pick the moments from the subtitles.')
-        try:
-            raw = mistral(f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{shrink_transcript(tr, 100000)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
-        except Exception as me:
-            errs.append(str(me)[:200]); print('mistral failed:', errs[-1])
     if raw is None and GROQ_KEYS:
-        tell('ℹ️ Letting Groq (backup AI) pick the moments from the subtitles.')
+        tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
         try:
             raw = groq(short_text, MOMENT_SYSTEM + ' Answer with one JSON object only.')
         except Exception as qe:
@@ -751,7 +740,7 @@ def a_find():
             if not ok:
                 tell(f'{i}. {m["title"]}\n🪝 {m["hook"]}\n(preview video could not be sent)')
         except Exception as e:
-            tell(f'{i}. {m["title"]} — preview failed: {str(e)[:300]}')
+            tell(f'{i}. {m["title"]} — preview failed: {why(e)}')
     btn = [[{'text': f'✅ Make {i}', 'callback_data': f'clip_pick:{JOB}:{i}'} for i in range(1, len(moments) + 1)],
            [{'text': '🗑 None of these', 'callback_data': f'clip_skip:{JOB}'}]]
     tell('Which moment should I make into the Short?', btn)
@@ -774,7 +763,7 @@ def a_make():
             'captions': m['captions'], 'beats': m['beats'], 'fill': 'crop'}
     pj = W / 'plan.json'; pj.write_text(json.dumps(plan))
     out = str(W / 'final.mp4')
-    subprocess.run([sys.executable, str(HERE / 'assemble_clip.py'), str(pj), out], check=True)
+    run_cmd([sys.executable, str(HERE / 'assemble_clip.py'), str(pj), out], timeout=2400)
     size = os.path.getsize(out)
     sb_put_file(f'clips/{JOB}/final.mp4', out, 'video/mp4')
     job['made'] = {'pick': PICK, 'title': m['title'], 'hook': m['hook'], 'movie_title': job['movie']['title']}
@@ -882,6 +871,7 @@ if __name__ == '__main__':
     except SystemExit:
         raise
     except Exception as e:
-        tell(f'⚠️ Clip lane ({ACTION}) stopped: {str(e)[:900]}')
-        print('FAILED:', e)
+        import traceback; traceback.print_exc()
+        tell(f'⚠️ Clip lane ({ACTION}) stopped: {why(e)}' + (f'\n\nFull log: {run_link()}' if run_link() else ''))
+        print('FAILED:', why(e))
         raise SystemExit(1)
