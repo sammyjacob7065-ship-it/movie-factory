@@ -225,13 +225,39 @@ def whisper_transcript(url, vid, minutes):
 _GN = {'n': 0}
 
 
+_GM = {'list': None}
+
+
+def gemini_models():
+    """Model names change and old ones get switched off (404). Ask Google which text models exist now; the configured one goes first."""
+    if _GM['list'] is not None:
+        return _GM['list']
+    found = []
+    try:
+        r = requests.get('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + GEMINI_KEYS[0], timeout=30)
+        if r.status_code == 200:
+            for m in r.json().get('models', []):
+                nm = m.get('name', '').replace('models/', '')
+                if 'generateContent' in (m.get('supportedGenerationMethods') or []) and 'flash' in nm and not any(x in nm for x in ('image', 'tts', 'live', 'audio', 'embed', 'thinking', 'lite', 'native')):
+                    found.append(nm)
+        else:
+            print('model list failed', r.status_code)
+    except Exception as e:
+        print('model list failed', str(e)[:100])
+    found = sorted(set(found), reverse=True)
+    out = [GEMINI_MODEL] + [m for m in found if m != GEMINI_MODEL][:3]
+    print('gemini models to try:', out)
+    _GM['list'] = out
+    return out
+
+
 def gemini(parts, system, temp=0.7):
     if not GEMINI_KEYS:
         raise RuntimeError('No GEMINI_KEYS secret in GitHub (add the Gemini keys, separated by commas).')
     body = {'systemInstruction': {'parts': [{'text': system}]}, 'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': {'temperature': temp, 'responseMimeType': 'application/json'}}
     last = ''
-    models = [GEMINI_MODEL] + [m for m in ('gemini-2.5-flash', 'gemini-2.0-flash') if m != GEMINI_MODEL]
+    models = gemini_models()
     for model in models:
         busy = 0
         for _ in range(len(GEMINI_KEYS) + 1):
@@ -242,6 +268,8 @@ def gemini(parts, system, temp=0.7):
                     txt = ''.join(p.get('text', '') for p in r.json()['candidates'][0]['content']['parts'])
                     return extract_json(txt)
                 last = f'{model} {r.status_code} {r.text[:120]}'; print('gemini', last)
+                if r.status_code == 404:
+                    break  # this model name no longer exists: next model
                 if r.status_code in (503, 500):
                     busy += 1
                     if busy >= 2:
@@ -604,7 +632,7 @@ def a_find():
         raw = gemini(parts, MOMENT_SYSTEM)
     except Exception as ge:
         if not GROQ_KEYS:
-            raise
+            raise RuntimeError(str(ge)[:300] + ' | The backup AI (Groq) also could not start because the GROQ_KEYS secret is empty or missing in GitHub (Settings > Secrets and variables > Actions).')
         tell('ℹ️ Gemini is busy, so I let Groq (backup AI) pick the moments from the subtitles.')
         print('gemini failed:', str(ge)[:200])
         raw = groq(f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}', MOMENT_SYSTEM + ' Answer with one JSON object only.')
