@@ -174,8 +174,19 @@ def public_url(path):
 
 
 # ------------------------------------------------------------------ yt-dlp
-def ytdlp(args, timeout=900):
-    cmd = ['yt-dlp', '--no-warnings'] + (['--cookies', COOKIES] if COOKIES and os.path.exists(COOKIES) else []) + args
+_YT_VARIANT = {'i': 0}
+YT_VARIANTS = [        # (extra yt-dlp arguments, use cookies?) - tried in this order when YouTube refuses the normal way
+    ([], True),
+    (['--extractor-args', 'youtube:player_client=web_embedded,web,tv'], True),
+    (['--extractor-args', 'youtube:player_client=mweb,web_safari'], True),
+    (['--extractor-args', 'youtube:player_client=web_embedded,web,tv'], False),
+    ([], False),
+]
+YT_RETRY_WORDS = ('player response', 'not a bot', 'sign in', 'unable to extract', 'requested format', 'http error 403', 'http error 429', 'confirm your age', 'nsig', 'challenge')
+
+
+def _ytdlp_once(args, timeout, extra, cookies):
+    cmd = ['yt-dlp', '--no-warnings'] + (['--cookies', COOKIES] if cookies and COOKIES and os.path.exists(COOKIES) else []) + extra + args
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as te:
@@ -186,6 +197,28 @@ def ytdlp(args, timeout=900):
             pass
         return 124, '', f'ERROR: TIMEOUT yt-dlp ran more than {timeout} seconds and was stopped. {tail}'
     return r.returncode, (r.stdout or ''), (r.stderr or '')
+
+
+def ytdlp(args, timeout=900):
+    """run yt-dlp. If YouTube refuses (no player response, bot check, 403...), try other ways in turn:
+    other player clients, then without cookies. The way that works is remembered for the rest of the run."""
+    if any(a.startswith('--extractor-args') for a in args):
+        return _ytdlp_once(args, timeout, [], True)
+    order = [_YT_VARIANT['i']] + [k for k in range(len(YT_VARIANTS)) if k != _YT_VARIANT['i']]
+    rc, out, err = 1, '', ''
+    for n, k in enumerate(order):
+        extra, ck = YT_VARIANTS[k]
+        rc, out, err = _ytdlp_once(args, timeout, extra, ck)
+        if rc == 0 or rc == 124:
+            if rc == 0 and k != _YT_VARIANT['i']:
+                print(f'yt-dlp: way {k} works, I keep it'); _YT_VARIANT['i'] = k
+            return rc, out, err
+        low = err.lower()
+        if not any(w in low for w in YT_RETRY_WORDS):
+            return rc, out, err                    # a different problem (private video, deleted...): trying again will not help
+        print(f'yt-dlp way {k} failed: {err.strip()[-160:]}')
+        time.sleep(4)
+    return rc, out, err
 
 
 def run_cmd(cmd, timeout=1800):
