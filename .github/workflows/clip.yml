@@ -65,12 +65,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Install tools
         run: |
           pip install -q -U --pre "yt-dlp[default]" requests pillow numpy
           curl -fsSL https://deno.land/install.sh | sh >/dev/null 2>&1 || true
           echo "$HOME/.deno/bin" >> $GITHUB_PATH
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-liberation >/dev/null
+      - name: Show which tools I have (so a problem can be traced)
+        run: |
+          echo "yt-dlp $(yt-dlp --version)"; node --version; (deno --version | head -1) || echo "no deno"; ffmpeg -version | head -1
       - name: Install the speech reader (optional, for films without subtitles)
         continue-on-error: true
         run: pip install -q faster-whisper
