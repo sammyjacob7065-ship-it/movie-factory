@@ -185,10 +185,19 @@ YT_VARIANTS = [        # (extra yt-dlp arguments, use cookies?) - tried in this 
 YT_RETRY_WORDS = ('player response', 'not a bot', 'sign in', 'unable to extract', 'requested format', 'http error 403', 'http error 429', 'confirm your age', 'nsig', 'challenge')
 
 
+_JS = {'on': True}
+JS_ARGS = ['--js-runtimes', 'deno', '--js-runtimes', 'node', '--remote-components', 'ejs:github']   # lets yt-dlp solve YouTube's speed check (otherwise downloads crawl)
+
+
 def _ytdlp_once(args, timeout, extra, cookies):
-    cmd = ['yt-dlp', '--no-warnings'] + (['--cookies', COOKIES] if cookies and COOKIES and os.path.exists(COOKIES) else []) + extra + args
+    cmd = ['yt-dlp', '--no-warnings'] + (JS_ARGS if _JS['on'] else []) + (['--cookies', COOKIES] if cookies and COOKIES and os.path.exists(COOKIES) else []) + extra + args
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0 and _JS['on'] and ('no such option' in (r.stderr or '').lower() or 'unrecognized arguments' in (r.stderr or '').lower()):
+            print('this yt-dlp does not know the JS options, I go on without them')
+            _JS['on'] = False
+            cmd = ['yt-dlp', '--no-warnings'] + (['--cookies', COOKIES] if cookies and COOKIES and os.path.exists(COOKIES) else []) + extra + args
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as te:
         tail = ''
         try:
@@ -398,20 +407,32 @@ def gemini_models():
     """Model names change and old ones get switched off (404). Ask Google which text models exist now; the configured one goes first."""
     if _GM['list'] is not None:
         return _GM['list']
-    found = []
-    try:
-        r = requests.get('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + GEMINI_KEYS[0], timeout=30)
-        if r.status_code == 200:
+    found, lite, other = [], [], []
+    for key in (GEMINI_KEYS or []):
+        try:
+            r = requests.get('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + key, timeout=30)
+            if r.status_code != 200:
+                print('model list failed', r.status_code, r.text[:120]); continue
             for m in r.json().get('models', []):
                 nm = m.get('name', '').replace('models/', '')
-                if 'generateContent' in (m.get('supportedGenerationMethods') or []) and 'flash' in nm and not any(x in nm for x in ('image', 'tts', 'live', 'audio', 'embed', 'thinking', 'lite', 'native')):
-                    found.append(nm)
-        else:
-            print('model list failed', r.status_code)
-    except Exception as e:
-        print('model list failed', str(e)[:100])
+                if 'generateContent' not in (m.get('supportedGenerationMethods') or []):
+                    continue
+                if any(x in nm for x in ('image', 'tts', 'live', 'audio', 'embed', 'thinking', 'native', 'omni', 'robotics', 'computer', 'veo', 'imagen', 'lyria', 'aqa')):
+                    continue
+                if 'flash' in nm:
+                    (lite if 'lite' in nm else found).append(nm)
+                elif nm.startswith('gemini-') and 'pro' not in nm:
+                    other.append(nm)        # newer free families that are not called "flash"
+
+            break
+        except Exception as e:
+            print('model list failed', str(e)[:100])
     found = sorted(set(found), reverse=True)
-    out = [GEMINI_MODEL] + [m for m in found if m != GEMINI_MODEL][:3]
+    lite = sorted(set(lite), reverse=True)
+    # newest full flash models first, then flash-lite (a different capacity pool, so it often works when the big one is busy)
+    pool = [m for m in found + lite if m != GEMINI_MODEL]
+    out = [GEMINI_MODEL] + pool[:3] + [m for m in lite if m != GEMINI_MODEL and m not in pool[:3]][:1]
+    out += [m for m in sorted(set(other), reverse=True) if m not in out][:2]
     print('gemini models to try:', out)
     _GM['list'] = out
     return out
@@ -502,13 +523,15 @@ def groq_models():
         print('groq model list failed', str(e)[:100])
     bad = ('whisper', 'guard', 'tts', 'playai', 'compound', 'embed', 'distil', 'vision', 'safeguard', 'orpheus')
     ids = [i for i in ids if i and not any(x in i.lower() for x in bad)]
-    prefs = ('gpt-oss-120b', 'llama-3.3-70b', 'llama-4', 'qwen', 'kimi', 'llama')
+    prefs = ('gpt-oss-120b', 'gpt-oss-20b', 'qwen3.8', 'qwen', 'llama-3.3-70b', 'llama-4', 'kimi', 'llama')
     ranked = []
     for p in prefs:
         for i in sorted(ids):
             if p in i.lower() and i not in ranked:
                 ranked.append(i)
-    out = ([GROQ_MODEL] if (GROQ_MODEL in ids or not ids) else []) + [i for i in ranked if i != GROQ_MODEL][:3]
+    if not ids:
+        ids = list(GROQ_FALLBACK); ranked = list(GROQ_FALLBACK)
+    out = ([GROQ_MODEL] if GROQ_MODEL in ids else []) + [i for i in ranked if i != GROQ_MODEL][:3]
     print('groq models to try:', out)
     _GRM['list'] = out or [GROQ_MODEL]
     return _GRM['list']
@@ -520,8 +543,10 @@ def groq(user_text, system, temp=0.6):
         raise RuntimeError('No GROQ_KEYS secret (fallback AI).')
     last = ''
     for model in groq_models():
-        body = {'model': model, 'temperature': temp, 'max_tokens': 3000, 'response_format': {'type': 'json_object'},
+        body = {'model': model, 'temperature': temp, 'max_tokens': 6000 if 'gpt-oss' in model else 3000, 'response_format': {'type': 'json_object'},
                 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_text}]}
+        if 'gpt-oss' in model:
+            body['reasoning_effort'] = 'low'        # these models think first; keep it short so the answer is not cut off
         for rnd in range(2):
             gone = False
             for _ in range(len(GROQ_KEYS)):
@@ -533,6 +558,8 @@ def groq(user_text, system, temp=0.6):
                     last = f'{model} {r.status_code} {r.text[:200]}'; print('groq', last)
                     if r.status_code in (404, 400) and 'response_format' in r.text:
                         body.pop('response_format', None); continue
+                    if r.status_code == 400 and 'reasoning' in r.text.lower() and 'reasoning_effort' in body:
+                        body.pop('reasoning_effort', None); continue
                     if r.status_code in (404, 400):
                         gone = True; break      # this model is not usable: next model
                     if r.status_code in (413, 429):
@@ -778,7 +805,8 @@ def small_preview(src, dest):
 # SAFETY NET: if a picture is still missing when you pick a moment, this script makes it itself with the Agnes keys (secret AGNES_KEYS), so a
 # problem in n8n never blocks a video and can be fixed here on GitHub.
 GROQ_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('GROQ_KEYS', '')) if k]
-GROQ_MODEL = clean(os.environ.get('GROQ_MODEL')) or 'llama-3.3-70b-versatile'
+GROQ_MODEL = clean(os.environ.get('GROQ_MODEL')) or 'openai/gpt-oss-120b'      # llama-3.3-70b was shut down for free accounts on 2026-08-16
+GROQ_FALLBACK = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b']   # used only if Groq's own model list cannot be read
 AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) if k]
 AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
 MAN = ('close-up head and shoulders portrait of a handsome Black African man in his thirties, short hair, neat trimmed beard, dark navy suit, white shirt, '

@@ -89,7 +89,7 @@ def bottom_fill():
 
 
 def movie_tag(text, font_path):
-    """film title: see-through dark box with a red outline and bold white text, soft shadow.
+    """film title: see-through white box with a yellow outline and bold black text.
     Top-right of the movie area, pulled in from the edge (same place as before)."""
     lay = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
     text = (text or '').strip()
@@ -109,15 +109,16 @@ def movie_tag(text, font_path):
     x1, y0 = W - 120, 28
     x0, y1 = x1 - bw, y0 + bh
     box = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
-    ImageDraw.Draw(box).rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(0, 0, 0, 105))      # transparent dark glass
+    ImageDraw.Draw(box).rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(255, 255, 255, 110))   # see-through white glass
     lay = Image.alpha_composite(lay, box)
     d = ImageDraw.Draw(lay)
-    d.rounded_rectangle((x0, y0, x1, y1), radius=14, outline=(230, 30, 40, 255), width=5)
-    d.text((x0 + padx, y0 + pady - 3), text, font=font, fill=(255, 255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0, 170))
+    d.rounded_rectangle((x0, y0, x1, y1), radius=14, outline=(255, 196, 0, 255), width=5)       # yellow outline
+    d.text((x0 + padx, y0 + pady - 3), text, font=font, fill=(0, 0, 0, 255))
     return lay
 
 
-SUB_W, SUB_H, SUB_SECS = 400, 200, 3.2
+SUB_W, SUB_H, SUB_SECS = 400, 200, 8.0
+TAP_AT = 4.0        # the finger taps the button at this second
 
 
 def _arrow(d, x, y, k):
@@ -140,10 +141,10 @@ def subscribe_frame(t, font_path, ss=2):
         sc, al = 1.0 - 0.15 * u, 1.0 - u
     else:
         sc, al = 1.0, 1.0
-    pressed = 1.55 <= t < 1.75
-    done = t >= 1.65
-    if 0.4 <= t < 1.55 and not done:
-        sc *= 1 + 0.025 * math.sin((t - 0.4) * 9)       # gentle pulse while waiting
+    pressed = TAP_AT <= t < TAP_AT + 0.2
+    done = t >= TAP_AT + 0.1
+    if 0.4 <= t < TAP_AT and not done:
+        sc *= 1 + 0.025 * math.sin((t - 0.4) * 5)       # gentle pulse while waiting
     if pressed:
         sc *= 0.93
     bw, bh = 250 * ss * sc, 76 * ss * sc
@@ -168,13 +169,13 @@ def subscribe_frame(t, font_path, ss=2):
         d.rectangle((bx - r * 1.2, by + r * 0.4, bx + r * 1.2, by + r * 0.9), fill=(255, 255, 255, 255))
         d.ellipse((bx - r * 0.3, by + r * 0.95, bx + r * 0.3, by + r * 1.5), fill=(255, 255, 255, 255))
     # the finger/cursor comes in from the lower right and taps
-    if 0.9 <= t < 2.3:
-        if t < 1.55:
-            u = (t - 0.9) / 0.65; u = 1 - (1 - u) ** 2
+    if TAP_AT - 0.8 <= t < TAP_AT + 0.9:
+        if t < TAP_AT:
+            u = (t - (TAP_AT - 0.8)) / 0.8; u = 1 - (1 - u) ** 2
             ax, ay = (cx + 190 * ss) + (cx + 45 * ss - (cx + 190 * ss)) * u, (cy + 130 * ss) + (cy + 10 * ss - (cy + 130 * ss)) * u
         else:
             ax, ay = cx + 45 * ss, cy + 10 * ss
-        a = min(1.0, (2.3 - t) / 0.3) if t > 2.0 else 1.0
+        a = min(1.0, (TAP_AT + 0.9 - t) / 0.3) if t > TAP_AT + 0.6 else 1.0
         cur = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
         _arrow(ImageDraw.Draw(cur), ax, ay, 1.5 * ss)
         if a < 1.0:
