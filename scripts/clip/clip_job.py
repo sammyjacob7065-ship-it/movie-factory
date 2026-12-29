@@ -21,7 +21,10 @@ def clean(v):
 
 
 ACTION = clean(os.environ.get('ACTION')) or 'find'
-JOB = clean(os.environ.get('JOB')) or ('c' + str(int(time.time())))
+_JOB_RAW = clean(os.environ.get('JOB')) or ('c' + str(int(time.time())))
+_mch = re.search(r'_ch([ABC])$', _JOB_RAW)
+CH = _mch.group(1) if _mch else ''            # channel letter chosen on Telegram (A / B / C), travels inside the job id
+JOB = _JOB_RAW[:_mch.start()] if _mch else _JOB_RAW
 QUERY = (os.environ.get('QUERY') or '').strip()
 URL = clean(os.environ.get('URL'))
 PICK = int(clean(os.environ.get('PICK')) or 1)
@@ -29,6 +32,10 @@ TG_TOKEN = clean(os.environ.get('TG_TOKEN')); TG_CHAT = clean(os.environ.get('TG
 TG_API = (os.environ.get('TG_API') or 'https://api.telegram.org').rstrip('/')
 YT_URL = clean(os.environ.get('YT_URL')); YT_TOKEN = clean(os.environ.get('YT_TOKEN'))
 YT_PRIVACY = clean(os.environ.get('YT_PRIVACY')) or 'public'
+try:
+    CHANNELS = json.loads(os.environ.get('CHANNELS') or '{}')       # {"A": {"url":..., "token":...}, "B": ..., "C": ...}
+except Exception:
+    CHANNELS = {}
 SB_URL = clean(os.environ.get('SUPABASE_URL')).rstrip('/'); SB_KEY = clean(os.environ.get('SUPABASE_SERVICE_KEY'))
 BUCKET = clean(os.environ.get('SUPABASE_BUCKET')) or 'betrayer-assets'
 HDR = {'Authorization': 'Bearer ' + SB_KEY, 'apikey': SB_KEY}
@@ -624,6 +631,16 @@ AGNES_KEYS = [k for k in re.split(r'[,\s]+', os.environ.get('AGNES_KEYS', '')) i
 AGNES_URL = os.environ.get('AGNES_URL') or 'https://apihub.agnes-ai.com/v1/images/generations'
 MAN = ('close-up head and shoulders portrait of a handsome Black African man in his thirties, short hair, neat trimmed beard, dark navy suit, white shirt, '
        'plain dark blue studio background, face centered in the frame, looking at the camera, sharp realistic photo, no text')
+WOMAN = ('close-up head and shoulders portrait of a beautiful Black African woman in her late twenties, neat braids tied back, elegant red blazer over a white top, '
+         'plain dark blue studio background, face centered in the frame, looking at the camera, sharp realistic photo, no text')
+MAN2 = ('close-up head and shoulders portrait of a Black African man in his forties, short hair with a little grey, short grey beard, charcoal grey suit, light blue shirt, '
+        'plain warm brown studio background, face centered in the frame, looking at the camera, sharp realistic photo, no text')
+# who reacts on which channel: folder in Supabase and how the person looks
+CHANNEL_INFO = {
+    'A': {'folder': 'woman', 'who': 'the woman', 'look': WOMAN, 'label': 'A · woman'},
+    'B': {'folder': 'man', 'who': 'the man', 'look': MAN, 'label': 'B · MovieeGist'},
+    'C': {'folder': 'man2', 'who': 'the second man', 'look': MAN2, 'label': 'C · new man'},
+}
 FACE_LOOK = {
     'neutral': 'calm serious expression, mouth closed',
     'shock': 'extremely shocked, eyes wide open, mouth open in disbelief',
@@ -654,7 +671,7 @@ def agnes_picture(prompt, dest, ref_urls=None):
     for refs in variants:
         body = {'model': 'agnes-image-2.1-flash', 'prompt': prompt[:1700], 'size': '1K', 'ratio': '16:9'}
         if refs:
-            body['prompt'] = ('Use the reference picture for the exact same man: same face, skin tone, hair, beard and suit. Only the expression changes. ' + prompt)[:1700]
+            body['prompt'] = ('Use the reference picture for the exact same person: same face, skin tone, hair, beard and clothes. Only the expression changes. ' + prompt)[:1700]
             body['extra_body'] = {'image': refs, 'response_format': 'b64_json'}
         else:
             body['return_base64'] = True
@@ -702,10 +719,10 @@ def repair_bytes(content):
     return content
 
 
-def normalize_reference():
+def normalize_reference(folder='man'):
     """Agnes must be able to download the neutral picture. Re-save it as a proper PNG with the right content-type
     (the n8n save can leave a wrong type) and print what the public link serves."""
-    url = public_url('clips/man/neutral.png')
+    url = public_url(f'clips/{folder}/neutral.png')
     try:
         h = requests.get(url, timeout=60)
         print('neutral link BEFORE:', h.status_code, h.headers.get('content-type'), len(h.content), 'bytes, starts', h.content[:8])
@@ -720,7 +737,7 @@ def normalize_reference():
         if im.width > 1280:
             im = im.resize((1280, int(im.height * 1280 / im.width)))
         buf = io.BytesIO(); im.save(buf, 'PNG', optimize=True)
-        sb_put('clips/man/neutral.png', buf.getvalue(), 'image/png')
+        sb_put(f'clips/{folder}/neutral.png', buf.getvalue(), 'image/png')
         h2 = requests.get(url + '?r=' + str(int(time.time())), timeout=60)
         print('neutral link AFTER:', h2.status_code, h2.headers.get('content-type'), len(h2.content), 'bytes')
         return True
@@ -729,9 +746,9 @@ def normalize_reference():
         return False
 
 
-def fetch_face(name):
+def fetch_face(name, folder='man'):
     """the face picture bytes from Supabase (repairing a JSON-text save and fixing it in Supabase), or None"""
-    r = requests.get(public_url(f'clips/man/{name}.png'), timeout=60)
+    r = requests.get(public_url(f'clips/{folder}/{name}.png'), timeout=60)
     if r.status_code != 200 or len(r.content) < 5000:
         return None
     data = repair_bytes(r.content)
@@ -741,31 +758,34 @@ def fetch_face(name):
             import io
             im = Image.open(io.BytesIO(data)).convert('RGB')
             buf = io.BytesIO(); im.save(buf, 'PNG', optimize=True); data = buf.getvalue()
-            sb_put(f'clips/man/{name}.png', data, 'image/png')
+            sb_put(f'clips/{folder}/{name}.png', data, 'image/png')
             print('repaired face in Supabase:', name)
         except Exception as e:
             print('face repair failed', name, str(e)[:150]); return None
     return data
 
 
-def ensure_faces(needed):
+def ensure_faces(needed, ch='B'):
+    info = CHANNEL_INFO.get(ch) or CHANNEL_INFO['B']
+    folder, look = info['folder'], info['look']
     fd = W / 'faces'; fd.mkdir(exist_ok=True)
     have = {}
-    if len(needed) > 1 or 'neutral' not in needed:
-        pass
+    told = False
     for name in ['neutral'] + [n for n in needed if n != 'neutral']:
         local = fd / f'{name}.png'
-        data = fetch_face(name)
+        data = fetch_face(name, folder)
         if data:
             local.write_bytes(data); have[name] = str(local); continue
-        # missing: make it here (safety net)
-        print('face missing in Supabase, making it here:', name)
-        ref = [public_url('clips/man/neutral.png')] if name != 'neutral' and 'neutral' in have else None
-        got = agnes_picture(f'{MAN}, {FACE_LOOK[name]}', str(local), ref)
+        # missing: make it here (first time for a new person, or a safety net)
+        print('face missing in Supabase, making it here:', folder, name)
+        if not told and ch != 'B':
+            tell(f'🎨 First time for channel {ch}: making {info["who"]}\'s pictures now. This takes a few minutes, only once.'); told = True
+        ref = [public_url(f'clips/{folder}/neutral.png')] if name != 'neutral' and 'neutral' in have else None
+        got = agnes_picture(f'{look}, {FACE_LOOK[name]}', str(local), ref)
         if got:
-            sb_put_file(f'clips/man/{name}.png', str(local), 'image/png'); have[name] = str(local); continue
+            sb_put_file(f'clips/{folder}/{name}.png', str(local), 'image/png'); have[name] = str(local); continue
         if name == 'neutral':
-            raise RuntimeError('The reaction man pictures are not ready and I could not make them (add the GitHub secret AGNES_KEYS, or wait for /newclip to finish making them in Telegram).')
+            raise RuntimeError(f'The pictures for channel {ch} are not ready and I could not make them. Agnes said: {agnes_picture.last_error or "nothing"}')
         print('face unavailable, using neutral:', name, '|', agnes_picture.last_error); have[name] = have['neutral']
         tell(f'⚠️ Could not make the "{name}" face, using the neutral one. Agnes said: {agnes_picture.last_error}')
     return have
@@ -918,8 +938,12 @@ def a_make():
     if PICK < 1 or PICK > len(job['moments']):
         raise RuntimeError('Pick 1, 2 or 3.')
     m = job['moments'][PICK - 1]
-    tell(f'🛠 Making moment {PICK}: {m["title"]}')
-    faces = ensure_faces(sorted({b['face'] for b in m['beats']}))
+    if not CH:
+        btns = [[{'text': CHANNEL_INFO[c]['label'], 'callback_data': f'clip_pick:{JOB}_ch{c}:{PICK}'} for c in 'ABC']]
+        tell(f'🎯 Moment {PICK}: {m["title"]}\n\nWhich channel is this video for? Your choice decides who reacts on top:\nA = the woman, B = the man, C = the second man.', btns)
+        return
+    tell(f'🛠 Making moment {PICK} for channel {CH}: {m["title"]}')
+    faces = ensure_faces(sorted({b['face'] for b in m['beats']}), CH)
     movie = cut_section(job['url'], m['start'], m['end'], str(W / 'movie'), height=720)
     if cut_section.got and cut_section.got < 720:
         tell(f'ℹ️ YouTube only gave me {cut_section.got}p for this clip, so the picture will be a bit soft.')
@@ -932,10 +956,10 @@ def a_make():
     out = fit_size(out)
     size = os.path.getsize(out)
     sb_put_file(f'clips/{JOB}/final.mp4', out, 'video/mp4')
-    job['made'] = {'pick': PICK, 'title': m['title'], 'hook': m['hook'], 'movie_title': job['movie']['title']}
+    job['made'] = {'pick': PICK, 'title': m['title'], 'hook': m['hook'], 'movie_title': job['movie']['title'], 'channel': CH}
     sb_put_json(f'clips/{JOB}/job.json', job)
-    cap = f'🎞 {m["title"]}\n{int(m["end"] - m["start"])} s · channel B'
-    btn = [[{'text': '✅ Post to YouTube', 'callback_data': f'clip_post:{JOB}'}, {'text': '🗑 Skip it', 'callback_data': f'clip_skip:{JOB}'}]]
+    cap = f'🎞 {m["title"]}\n{int(m["end"] - m["start"])} s · channel {CH}'
+    btn = [[{'text': f'✅ Post to channel {CH}', 'callback_data': f'clip_post:{JOB}_ch{CH}'}, {'text': '🗑 Skip it', 'callback_data': f'clip_skip:{JOB}_ch{CH}'}]]
     if size < 49 * 1024 * 1024 and send_video(out, cap, btn):
         return
     tell(f'{cap}\n(too big for Telegram: {size // 1048576} MB) Watch: {public_url(f"clips/{JOB}/final.mp4")}', btn)
@@ -984,48 +1008,54 @@ def a_post():
     if not job or not job.get('made'):
         raise RuntimeError('That video is no longer saved (already posted or skipped).')
     mm = job['made']
+    ch = CH or mm.get('channel') or 'B'
+    cinfo = CHANNELS.get(ch) or {}
+    yt_url = cinfo.get('url') or YT_URL
+    yt_token = cinfo.get('token') or YT_TOKEN
+    if not yt_url or not yt_token:
+        raise RuntimeError(f'No upload address or token for channel {ch}. Add the GitHub secret CHANNELS.')
     yt_title = (clean_movie_title(mm.get('movie_title')) or mm['title'])
     desc = (f'{mm["hook"]}\n\n🎬 {mm["movie_title"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n#moviegist #movieclips #nollywood #hollywood #shorts')
-    r = requests.post(YT_URL, headers={'x-api-token': YT_TOKEN, 'Content-Type': 'application/json'},
+    r = requests.post(yt_url, headers={'x-api-token': yt_token, 'Content-Type': 'application/json'},
                       json={'video_url': public_url(f'clips/{JOB}/final.mp4'), 'title': (yt_title + ' #shorts')[:100], 'description': desc,
                             'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
     if r.status_code < 300:
-        tell(f'✅ Channel B: "{yt_title}" is on YouTube.\n{r.text[:200]}')
+        tell(f'✅ Channel {ch}: "{yt_title}" is on YouTube.\n{r.text[:200]}')
         sb_delete([f'clips/{JOB}/job.json', f'clips/{JOB}/final.mp4'])
     else:
         tell(f'⚠️ The YouTube upload failed ({r.status_code}): {r.text[:300]}\nThe video is still saved. Press Post again to retry.',
-             [[{'text': '✅ Post to YouTube', 'callback_data': f'clip_post:{JOB}'}, {'text': '🗑 Skip it', 'callback_data': f'clip_skip:{JOB}'}]])
+             [[{'text': f'✅ Post to channel {ch}', 'callback_data': f'clip_post:{JOB}_ch{ch}'}, {'text': '🗑 Skip it', 'callback_data': f'clip_skip:{JOB}_ch{ch}'}]])
         raise SystemExit(1)
 
 
 def a_faces():
-    """run by hand from GitHub (action = faces): makes the missing reaction man pictures and says exactly what Agnes answered"""
+    """run by hand from GitHub (action = faces): makes the missing reaction pictures. Put letters in the query: A, B, C or ABC (default B)."""
     if not AGNES_KEYS:
         raise RuntimeError('No AGNES_KEYS secret on GitHub.')
-    need = list(FACE_LOOK)
-    if os.environ.get('REDO'):
-        pass
+    chs = [c for c in (QUERY.upper() or 'B') if c in 'ABC'] or ['B']
     fd = W / 'faces'; fd.mkdir(exist_ok=True)
-    made, failed = [], []
-    normalize_reference()
-    for name in need:
-        if fetch_face(name):
-            continue
-        local = fd / f'{name}.png'
-        ref = [public_url('clips/man/neutral.png')] if name != 'neutral' else None
-        got = agnes_picture(f'{MAN}, {FACE_LOOK[name]}', str(local), ref)
-        if got:
-            sb_put_file(f'clips/man/{name}.png', str(local), 'image/png'); made.append(name)
-        else:
-            failed.append(name)
-            if name == 'neutral':
-                break
-    msg = ('🎨 Faces made on GitHub: ' + (', '.join(made) or 'none') + '.')
-    if failed:
-        msg += '\n⚠️ Failed: ' + ', '.join(failed) + '.\nAgnes said: ' + (agnes_picture.last_error or 'nothing')
-    else:
-        msg += ' All 7 are ready.'
-    tell(msg)
+    report = []
+    for ch in chs:
+        info = CHANNEL_INFO[ch]; folder = info['folder']
+        made, failed = [], []
+        if ch == 'B':
+            normalize_reference(folder)
+        for name in list(FACE_LOOK):
+            if fetch_face(name, folder):
+                continue
+            local = fd / f'{ch}_{name}.png'
+            ref = [public_url(f'clips/{folder}/neutral.png')] if name != 'neutral' else None
+            got = agnes_picture(f'{info["look"]}, {FACE_LOOK[name]}', str(local), ref)
+            if got:
+                sb_put_file(f'clips/{folder}/{name}.png', str(local), 'image/png'); made.append(name)
+            else:
+                failed.append(name)
+                if name == 'neutral':
+                    break
+        line = f'Channel {ch} ({info["who"]}): made ' + (', '.join(made) or 'none')
+        line += ('. FAILED: ' + ', '.join(failed) + ' | Agnes said: ' + (agnes_picture.last_error or 'nothing')) if failed else '. All 7 are ready.'
+        report.append(line)
+    tell('🎨 ' + '\n'.join(report))
 
 
 def a_skip():
