@@ -89,8 +89,8 @@ def bottom_fill():
 
 
 def movie_tag(text, font_path):
-    """film title: white rounded box with a red outline and bold black text (like the Canva sample), soft shadow.
-    Top-right of the movie area, pulled in from the edge."""
+    """film title: see-through dark box with a red outline and bold white text, soft shadow.
+    Top-right of the movie area, pulled in from the edge (same place as before)."""
     lay = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
     text = (text or '').strip()
     if not text:
@@ -108,13 +108,100 @@ def movie_tag(text, font_path):
     bw, bh = int(tw + padx * 2), int(size + pady * 2 + 4)
     x1, y0 = W - 120, 28
     x0, y1 = x1 - bw, y0 + bh
-    shadow = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).rounded_rectangle((x0 + 3, y0 + 7, x1 + 3, y1 + 7), radius=20, fill=(0, 0, 0, 130))
-    lay = Image.alpha_composite(lay, shadow.filter(ImageFilter.GaussianBlur(6)))
+    box = Image.new('RGBA', (W, MID_H), (0, 0, 0, 0))
+    ImageDraw.Draw(box).rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(0, 0, 0, 105))      # transparent dark glass
+    lay = Image.alpha_composite(lay, box)
     d = ImageDraw.Draw(lay)
-    d.rounded_rectangle((x0, y0, x1, y1), radius=20, fill=(255, 255, 255, 255), outline=(230, 30, 40, 255), width=5)
-    d.text((x0 + padx, y0 + pady - 3), text, font=font, fill=(0, 0, 0, 255))
+    d.rounded_rectangle((x0, y0, x1, y1), radius=14, outline=(230, 30, 40, 255), width=5)
+    d.text((x0 + padx, y0 + pady - 3), text, font=font, fill=(255, 255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0, 170))
     return lay
+
+
+SUB_W, SUB_H, SUB_SECS = 400, 200, 3.2
+
+
+def _arrow(d, x, y, k):
+    pts = [(0, 0), (0, 30), (8, 23), (14, 36), (20, 33), (14, 21), (24, 21)]
+    pts = [(x + px * k, y + py * k) for px, py in pts]
+    d.polygon(pts, fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
+
+
+def subscribe_frame(t, font_path, ss=2):
+    """one frame (RGBA) of the Subscribe pop-up at time t seconds: pops in, a finger taps, it turns to Subscribed, fades out"""
+    cw, ch = SUB_W * ss, SUB_H * ss
+    lay = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
+    # pop in with a small bounce, fade out at the end
+    if t < 0.35:
+        u = t / 0.35
+        sc = 0.55 + 0.6 * u if u < 0.75 else 1.15 - 0.15 * ((u - 0.75) / 0.25)
+        al = min(1.0, u * 1.6)
+    elif t > SUB_SECS - 0.35:
+        u = (t - (SUB_SECS - 0.35)) / 0.35
+        sc, al = 1.0 - 0.15 * u, 1.0 - u
+    else:
+        sc, al = 1.0, 1.0
+    pressed = 1.55 <= t < 1.75
+    done = t >= 1.65
+    if 0.4 <= t < 1.55 and not done:
+        sc *= 1 + 0.025 * math.sin((t - 0.4) * 9)       # gentle pulse while waiting
+    if pressed:
+        sc *= 0.93
+    bw, bh = 250 * ss * sc, 76 * ss * sc
+    cx, cy = 150 * ss, 90 * ss
+    box = (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)
+    d = ImageDraw.Draw(lay)
+    sh = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(sh).rounded_rectangle((box[0] + 3 * ss, box[1] + 6 * ss, box[2] + 3 * ss, box[3] + 6 * ss), radius=int(14 * ss * sc), fill=(0, 0, 0, 120))
+    lay = Image.alpha_composite(lay, sh.filter(ImageFilter.GaussianBlur(5 * ss)))
+    d = ImageDraw.Draw(lay)
+    color = (70, 70, 70, 255) if done else (230, 20, 30, 255)
+    d.rounded_rectangle(box, radius=int(14 * ss * sc), fill=color)
+    label = 'SUBSCRIBED' if done else 'SUBSCRIBE'
+    fs = int((30 if not done else 26) * ss * sc)
+    font = ImageFont.truetype(font_path, fs) if font_path else ImageFont.load_default()
+    tw = d.textlength(label, font=font)
+    tx = box[0] + (bw - tw) / 2 + (14 * ss * sc if done else 0)
+    d.text((tx, cy - fs * 0.62), label, font=font, fill=(255, 255, 255, 255))
+    if done:   # little bell
+        bx, by, r = box[0] + 34 * ss * sc, cy, 11 * ss * sc
+        d.ellipse((bx - r, by - r * 1.2, bx + r, by + r * 0.9), fill=(255, 255, 255, 255))
+        d.rectangle((bx - r * 1.2, by + r * 0.4, bx + r * 1.2, by + r * 0.9), fill=(255, 255, 255, 255))
+        d.ellipse((bx - r * 0.3, by + r * 0.95, bx + r * 0.3, by + r * 1.5), fill=(255, 255, 255, 255))
+    # the finger/cursor comes in from the lower right and taps
+    if 0.9 <= t < 2.3:
+        if t < 1.55:
+            u = (t - 0.9) / 0.65; u = 1 - (1 - u) ** 2
+            ax, ay = (cx + 190 * ss) + (cx + 45 * ss - (cx + 190 * ss)) * u, (cy + 130 * ss) + (cy + 10 * ss - (cy + 130 * ss)) * u
+        else:
+            ax, ay = cx + 45 * ss, cy + 10 * ss
+        a = min(1.0, (2.3 - t) / 0.3) if t > 2.0 else 1.0
+        cur = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
+        _arrow(ImageDraw.Draw(cur), ax, ay, 1.5 * ss)
+        if a < 1.0:
+            cur.putalpha(cur.getchannel('A').point(lambda v: int(v * a)))
+        lay = Image.alpha_composite(lay, cur)
+    if al < 1.0:
+        lay.putalpha(lay.getchannel('A').point(lambda v: int(v * max(al, 0))))
+    return lay.resize((SUB_W, SUB_H), Image.LANCZOS)
+
+
+def make_subscribe_mov(path, font_path):
+    """3-second Subscribe animation with a see-through background (mov, png frames)"""
+    enc = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{SUB_W}x{SUB_H}', '-r', str(FPS),
+                            '-i', '-', '-c:v', 'qtrle', path], stdin=subprocess.PIPE)
+    for f in range(int(SUB_SECS * FPS)):
+        enc.stdin.write(np.asarray(subscribe_frame(f / FPS, font_path)).tobytes())
+    enc.stdin.close(); enc.wait()
+    return path
+
+
+def sub_times(dur):
+    """when the button pops up: at every full minute (1:00, 2:00 ...) and once near the end"""
+    ts = [60.0 * k for k in range(1, int(dur // 60) + 1) if 60.0 * k + SUB_SECS < dur - 1]
+    end = dur - SUB_SECS - 1.2
+    if end > 8 and all(end - t > 12 for t in ts):
+        ts.append(end)
+    return ts
 
 
 def motion(move, age):
@@ -182,16 +269,28 @@ def main(plan_path, out_path):
     fc = (f'[1:v]split[m1][m2];[m1]scale=-2:{MID_H}:flags=lanczos,crop={W}:{MID_H}{clean},setsar=1[mc];' if plan.get('fill', 'crop') == 'crop'
           else f'[1:v]split[m1][m2];[m1]scale={W}:-2:flags=lanczos,pad={W}:{MID_H}:(ow-iw)/2:(oh-ih)/2:black{clean},setsar=1[mc];')
     # red film-title box on the movie, and a dark blurred band at the bottom (YouTube covers that part with its own text)
-    fc += '[mc][2:v]overlay=0:0:shortest=1[mid];'
+    fc += '[mc][2:v]overlay=0:0:shortest=1[mid0];'
+    subs = sub_times(dur)
+    sub_mov = out_path + '.sub.mov'
+    sub_inputs, last = [], 'mid0'
+    if subs:
+        make_subscribe_mov(sub_mov, font)
+        for k, ts in enumerate(subs):
+            sub_inputs += ['-itsoffset', f'{ts:.2f}', '-i', sub_mov]
+            nxt = f'mids{k}'
+            fc += f'[{last}][{3 + k}:v]overlay=36:{MID_H - SUB_H - 10}:eof_action=pass[{nxt}];'
+            last = nxt
+        print('subscribe button at', [round(x, 1) for x in subs])
+    fc += f'[{last}]null[mid];'
     fc += f'[m2]scale={W}:{BOT_H}:force_original_aspect_ratio=increase,crop={W}:{BOT_H},boxblur=28:3,eq=brightness=-0.22,drawbox=0:0:{W}:8:color=0xFFC400:t=fill,setsar=1[bot];'
     fc += '[0:v][mid]vstack=inputs=2[tm];[tm][bot]vstack=inputs=2[v]'
-    inputs = ['-i', tmp_top, '-i', movie, '-loop', '1', '-framerate', str(FPS), '-t', f'{dur:.3f}', '-i', bar_png]
+    inputs = ['-i', tmp_top, '-i', movie, '-loop', '1', '-framerate', str(FPS), '-t', f'{dur:.3f}', '-i', bar_png] + sub_inputs
     amap = ['-map', '1:a'] if has_a else []
     cmd = ['ffmpeg', '-y', '-loglevel', 'error'] + inputs + ['-filter_complex', fc, '-map', '[v]'] + amap + \
           ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k',
            '-t', f'{dur:.3f}', '-movflags', '+faststart', out_path]
     r = subprocess.run(cmd, capture_output=True, text=True)
-    for tmp in (tmp_top, bar_png):
+    for tmp in (tmp_top, bar_png, sub_mov):
         try: os.remove(tmp)
         except OSError: pass
     if r.returncode != 0:
