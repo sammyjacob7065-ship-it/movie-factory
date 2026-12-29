@@ -1,15 +1,8 @@
 name: Clip lane (all channels)
 
-# Daily timers (Lagos time = UTC+1): A 8:07, B 9:07, C 10:07, each with a backup try 30 minutes later.
-# The backup only runs if the first try never started (GitHub sometimes skips a timer). Each channel is its own run.
+# The daily timers (A 8am, B 9am, C 10am Lagos) are in n8n (nodes 'Clip Timer ...') and start this job with channel = A, B or C.
+# Each channel is its own run, so a slow channel never blocks the next one.
 on:
-  schedule:
-    - cron: '7 7 * * *'
-    - cron: '37 7 * * *'
-    - cron: '7 8 * * *'
-    - cron: '37 8 * * *'
-    - cron: '7 9 * * *'
-    - cron: '37 9 * * *'
   workflow_dispatch:
     inputs:
       channel:
