@@ -67,7 +67,7 @@ jobs:
           python-version: '3.11'
       - name: Install tools
         run: |
-          pip install -q -U "yt-dlp[default]" requests pillow numpy
+          pip install -q -U --pre "yt-dlp[default]" requests pillow numpy
           curl -fsSL https://deno.land/install.sh | sh >/dev/null 2>&1 || true
           echo "$HOME/.deno/bin" >> $GITHUB_PATH
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-liberation >/dev/null
