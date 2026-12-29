@@ -94,8 +94,8 @@ jobs:
           QUERY: ${{ inputs.query }}
           URL: ${{ inputs.url }}
           PICK: ${{ inputs.pick }}
-          TG_TOKEN: ${{ inputs.tg_token || secrets.TG_TOKEN }}
-          TG_CHAT: ${{ inputs.tg_chat || secrets.TG_CHAT }}
+          TG_TOKEN: ${{ inputs.tg_token || secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ inputs.tg_chat || secrets.TELEGRAM_CHAT_ID }}
           YT_TOKEN: ${{ inputs.yt_token }}
           YT_URL: ${{ inputs.yt_url }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -110,8 +110,8 @@ jobs:
       - name: Tell me if the job itself failed
         if: failure() || cancelled()
         env:
-          TG_TOKEN: ${{ inputs.tg_token || secrets.TG_TOKEN }}
-          TG_CHAT: ${{ inputs.tg_chat || secrets.TG_CHAT }}
+          TG_TOKEN: ${{ inputs.tg_token || secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ inputs.tg_chat || secrets.TELEGRAM_CHAT_ID }}
           ACTION: ${{ inputs.action || 'find' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
