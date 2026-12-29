@@ -1,6 +1,12 @@
-name: Clip lane (channel B)
+name: Clip lane (all channels)
 
+# Lagos time: A at 8:00, B at 9:00, C at 10:00 (GitHub runs on UTC, Lagos is UTC+1).
+# Each channel is its own run, so a slow channel never blocks the next one.
 on:
+  schedule:
+    - cron: '0 7 * * *'
+    - cron: '0 8 * * *'
+    - cron: '0 9 * * *'
   workflow_dispatch:
     inputs:
       action:
@@ -82,13 +88,14 @@ jobs:
           if [ -n "$YT_COOKIES" ]; then printf '%s\n' "$YT_COOKIES" > "$RUNNER_TEMP/cookies.txt"; echo "cookies ready"; else echo "no YT_COOKIES secret"; fi
       - name: Run
         env:
-          ACTION: ${{ inputs.action }}
+          ACTION: ${{ inputs.action || 'find' }}
+          SCHED_CH: ${{ github.event_name == 'schedule' && (github.event.schedule == '0 7 * * *' && 'A' || github.event.schedule == '0 8 * * *' && 'B' || 'C') || '' }}
           JOB: ${{ inputs.job }}
           QUERY: ${{ inputs.query }}
           URL: ${{ inputs.url }}
           PICK: ${{ inputs.pick }}
-          TG_TOKEN: ${{ inputs.tg_token }}
-          TG_CHAT: ${{ inputs.tg_chat }}
+          TG_TOKEN: ${{ inputs.tg_token || secrets.TG_TOKEN }}
+          TG_CHAT: ${{ inputs.tg_chat || secrets.TG_CHAT }}
           YT_TOKEN: ${{ inputs.yt_token }}
           YT_URL: ${{ inputs.yt_url }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -103,9 +110,9 @@ jobs:
       - name: Tell me if the job itself failed
         if: failure() || cancelled()
         env:
-          TG_TOKEN: ${{ inputs.tg_token }}
-          TG_CHAT: ${{ inputs.tg_chat }}
-          ACTION: ${{ inputs.action }}
+          TG_TOKEN: ${{ inputs.tg_token || secrets.TG_TOKEN }}
+          TG_CHAT: ${{ inputs.tg_chat || secrets.TG_CHAT }}
+          ACTION: ${{ inputs.action || 'find' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
