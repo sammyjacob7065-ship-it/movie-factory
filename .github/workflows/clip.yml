@@ -1,14 +1,22 @@
 name: Clip lane (all channels)
 
-# Lagos time: A at 8:00, B at 9:00, C at 10:00 (GitHub runs on UTC, Lagos is UTC+1).
-# Each channel is its own run, so a slow channel never blocks the next one.
+# Daily timers (Lagos time = UTC+1): A 8:07, B 9:07, C 10:07, each with a backup try 30 minutes later.
+# The backup only runs if the first try never started (GitHub sometimes skips a timer). Each channel is its own run.
 on:
   schedule:
-    - cron: '0 7 * * *'
-    - cron: '0 8 * * *'
-    - cron: '0 9 * * *'
+    - cron: '7 7 * * *'
+    - cron: '37 7 * * *'
+    - cron: '7 8 * * *'
+    - cron: '37 8 * * *'
+    - cron: '7 9 * * *'
+    - cron: '37 9 * * *'
   workflow_dispatch:
     inputs:
+      channel:
+        description: 'Daily timer: A / B / C (leave empty for a normal run)'
+        required: false
+        default: ''
+        type: string
       action:
         description: 'find / make / post / skip / faces'
         required: true
@@ -89,7 +97,8 @@ jobs:
       - name: Run
         env:
           ACTION: ${{ inputs.action || 'find' }}
-          SCHED_CH: ${{ github.event_name == 'schedule' && (github.event.schedule == '0 7 * * *' && 'A' || github.event.schedule == '0 8 * * *' && 'B' || 'C') || '' }}
+          SCHED_CH: ${{ github.event_name == 'schedule' && ((github.event.schedule == '7 7 * * *' || github.event.schedule == '37 7 * * *') && 'A' || (github.event.schedule == '7 8 * * *' || github.event.schedule == '37 8 * * *') && 'B' || 'C') || inputs.channel }}
+          SCHED_AUTO: ${{ github.event_name == 'schedule' && '1' || '' }}
           JOB: ${{ inputs.job }}
           QUERY: ${{ inputs.query }}
           URL: ${{ inputs.url }}
