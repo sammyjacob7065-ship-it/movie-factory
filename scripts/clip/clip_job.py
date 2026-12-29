@@ -99,15 +99,55 @@ def send_video(path, caption, buttons=None):
 
 
 # ------------------------------------------------------------------ supabase
-def sb_put(path, data, ctype):
-    r = requests.post(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers={**HDR, 'Content-Type': ctype, 'x-upsert': 'true'}, data=data, timeout=300)
-    if r.status_code >= 300:
-        raise RuntimeError(f'Supabase upload failed ({r.status_code}): {r.text[:200]}')
+def _short_err(r):
+    t = (r.text or '').strip()
+    if t.startswith('<'):          # an HTML page from the gateway (Cloudflare): say it in plain words
+        return 'the storage gateway answered with an error page (it is usually a short hiccup on their side)'
+    return t[:200]
+
+
+def sb_put(path, data, ctype, tries=5):
+    """upload with patient retries: gateway errors (520, 502, 503, 504), timeouts and dropped connections usually clear in a minute"""
+    waits = [5, 15, 30, 60]
+    last = ''
+    for k in range(tries):
+        try:
+            r = requests.post(f'{SB_URL}/storage/v1/object/{BUCKET}/{path}', headers={**HDR, 'Content-Type': ctype, 'x-upsert': 'true'}, data=data, timeout=300)
+            if r.status_code < 300:
+                return
+            last = f'{r.status_code}: {_short_err(r)}'
+            if r.status_code < 500 and r.status_code not in (408, 429):
+                raise RuntimeError(f'Supabase upload failed ({last})')        # a real refusal (too big, wrong key...): do not retry
+        except RuntimeError:
+            raise
+        except Exception as e:
+            last = f'{type(e).__name__}: {str(e)[:150]}'
+        print(f'upload try {k + 1}/{tries} failed: {last}')
+        if k < tries - 1:
+            time.sleep(waits[min(k, len(waits) - 1)])
+    raise RuntimeError(f'Supabase upload failed after {tries} tries ({last})')
 
 
 def sb_put_file(path, local, ctype):
-    with open(local, 'rb') as f:
-        sb_put(path, f, ctype)
+    for attempt in (1, 2):
+        try:
+            # the file is opened again on every try, because a failed try has already read it
+            if ctype.startswith('video/'):
+                size = os.path.getsize(local)
+                data = None
+                with open(local, 'rb') as f:
+                    data = f.read()
+                sb_put(path, data, ctype, tries=3 if attempt == 1 else 4)
+            else:
+                with open(local, 'rb') as f:
+                    sb_put(path, f.read(), ctype)
+            return
+        except RuntimeError as e:
+            if attempt == 1 and ctype.startswith('video/') and 'after' in str(e) and os.path.getsize(local) > 20 * 1024 * 1024:
+                print('still failing, I make the video smaller and try again')
+                local = fit_size(local, 22)
+                continue
+            raise
 
 
 def sb_json(path):
