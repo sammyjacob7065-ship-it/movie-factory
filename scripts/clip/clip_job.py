@@ -26,8 +26,31 @@ _mch = re.search(r'_ch([ABC])$', _JOB_RAW)
 CH = _mch.group(1) if _mch else ''            # channel letter chosen on Telegram (A / B / C), travels inside the job id
 JOB = _JOB_RAW[:_mch.start()] if _mch else _JOB_RAW
 QUERY = (os.environ.get('QUERY') or '').strip()
+SCHED_CH = clean(os.environ.get('SCHED_CH')).upper()
+if SCHED_CH not in ('A', 'B', 'C'):
+    SCHED_CH = ''
+NICHES = {      # what each channel looks for when the timer starts it (one is chosen per day, two are searched together)
+    'A': ['yoruba movie latest', 'yoruba drama', 'yoruba love betrayal', 'yoruba family wahala', 'yoruba revenge'],
+    'B': ['nollywood drama revenge', 'nollywood betrayal marriage', 'nigerian movie family secrets', 'nollywood rich vs poor', 'nollywood love triangle'],
+    'C': ['nollywood comedy', 'nigerian comedy movie', 'nollywood funny family', 'nollywood comedy drama', 'nigerian funny movie'],
+}
+FLAVOR = {
+    'A': 'a strong dramatic Yoruba film scene: a fight, accusation, betrayal, curse, slap or shocking reveal',
+    'B': 'a gripping dramatic scene: a betrayal, confrontation, slap, shocking reveal or twist',
+    'C': 'a really FUNNY scene with a clear punchline or a hilarious reaction that makes people laugh out loud',
+}
+MIN_VIEWS = 500000          # films below this are skipped (it drops to 200000, then to anything, only if nothing else is found)
+MIN_SCORE = 7               # a moment must score at least this (1 to 10) to be shown
 URL = clean(os.environ.get('URL'))
 PICK = int(clean(os.environ.get('PICK')) or 1)
+EXTRA_QUERIES = []
+if SCHED_CH and ACTION == 'find' and not URL:
+    if not CH:
+        CH = SCHED_CH
+    _pool = list(NICHES[SCHED_CH]); random.Random(time.strftime('%Y%m%d') + SCHED_CH).shuffle(_pool)
+    if not QUERY:
+        QUERY = _pool[0]
+    EXTRA_QUERIES = [q for q in _pool[1:2]]
 TG_TOKEN = clean(os.environ.get('TG_TOKEN')); TG_CHAT = clean(os.environ.get('TG_CHAT'))
 TG_API = (os.environ.get('TG_API') or 'https://api.telegram.org').rstrip('/')
 YT_URL = clean(os.environ.get('YT_URL')); YT_TOKEN = clean(os.environ.get('YT_TOKEN'))
@@ -172,9 +195,21 @@ def video_id(url):
     return m.group(1) if m else None
 
 
-def search_movies(query):
-    q = f'ytsearch25:{query} full movie'
-    rc, out, err = ytdlp(['--flat-playlist', '--print', '%(id)s\t%(duration)s\t%(view_count)s\t%(title)s\t%(channel)s', q], timeout=120)
+def search_movies(query, extra=()):
+    items, seen, rc, err = [], set(), 0, ''
+    for qq in [query] + list(extra):
+        rc1, out1, err1 = ytdlp(['--flat-playlist', '--print', '%(id)s\t%(duration)s\t%(view_count)s\t%(title)s\t%(channel)s',
+                                 f'ytsearch25:{qq} full movie'], timeout=120)
+        rc, err = (rc1 or rc), (err1 or err)
+        for it in _parse_search(out1):
+            if it['id'] not in seen:
+                seen.add(it['id']); items.append(it)
+    if not items and rc != 0:
+        raise RuntimeError('YouTube search failed: ' + explain_ytdlp(err))
+    return items
+
+
+def _parse_search(out):
     items = []
     for ln in out.splitlines():
         p = ln.split('\t')
@@ -189,8 +224,18 @@ def search_movies(query):
         if dur < 40 * 60 or dur > 4 * 3600 or re.search(r'trailer|teaser|review|reaction|scene\b', title, re.I):
             continue
         items.append({'id': p[0], 'duration': dur, 'views': views, 'title': title, 'channel': p[4]})
-    if not items and rc != 0:
-        raise RuntimeError('YouTube search failed: ' + explain_ytdlp(err))
+    return items
+
+
+def by_views(items):
+    """hard rule: only films people really watched. 500k+ views; if fewer than 3 such films, 200k+; if still none, anything."""
+    for lim in (MIN_VIEWS, 200000):
+        big = [i for i in items if i['views'] >= lim]
+        if len(big) >= 3:
+            if lim != MIN_VIEWS:
+                tell(f'ℹ️ Not enough films with {MIN_VIEWS // 1000}k+ views for this search, so I used films with {lim // 1000}k+ views.')
+            return big
+    tell('ℹ️ I could not find popular films (200k+ views) for this search, so I used what I found.')
     return items
 
 
@@ -299,7 +344,19 @@ def gemini_models():
     return out
 
 
+_LAST_AI = {'t': 0.0}
+
+
+def cool(gap):
+    """cool-down: keep a pause between two AI calls so Gemini and Groq are never hammered"""
+    wait = _LAST_AI['t'] + gap - time.time()
+    if wait > 0:
+        time.sleep(wait)
+    _LAST_AI['t'] = time.time()
+
+
 def gemini(parts, system, temp=0.7):
+    cool(8)
     if not GEMINI_KEYS:
         raise RuntimeError('No GEMINI_KEYS secret in GitHub (add the Gemini keys, separated by commas).')
     body = {'systemInstruction': {'parts': [{'text': system}]}, 'contents': [{'role': 'user', 'parts': parts}],
@@ -385,6 +442,7 @@ def groq_models():
 
 
 def groq(user_text, system, temp=0.6):
+    cool(5)
     if not GROQ_KEYS:
         raise RuntimeError('No GROQ_KEYS secret (fallback AI).')
     last = ''
@@ -419,6 +477,13 @@ MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a 
 You are given a movie (transcript with [minutes:seconds] times, or the video itself). Find the 3 BEST moments for the clip.
 A moment is ONE continuous scene of {MIN_LEN} to {MAX_LEN} seconds with a clear start and a strong payoff: a shock, a fight, a betrayal, a reveal, a slap, a confession, a twist.
 The 3 moments must not overlap. Never use the first 3 minutes (intro) or the last 3 minutes (end credits).
+HARD RULES, HOOK MOMENTS ONLY. A scene is allowed ONLY if ALL of these are true:
+1. The first 5 seconds already grab the viewer: a shout, an accusation, a slap, a threat, a shocking line, a loud quarrel, a reveal. No slow build-up, no greetings.
+2. The clip tells a small story by itself: a problem, rising tension, and a payoff at the end (a shock, a twist, a punchline, a confession).
+3. Someone who has NOT seen the film understands what is going on from the clip alone.
+4. It is NOT any of these: walking, driving, greetings, small talk, phone calls without drama, travel, scenery, prayers, introductions, long silent stares, scenes that only set up the story.
+Start the clip a few seconds BEFORE the key line so the hook lands in the first seconds. If a scene is not truly a hook scene, leave it out. A short list of great scenes is better than a full list with weak ones.
+Give every moment a "score" from 1 to 10 (10 = people stop scrolling). Only give scenes that score {MIN_SCORE} or more.
 The audience is NIGERIAN. For each moment write, in SIMPLE English a child can read, with a LIGHT Nigerian pidgin flavour in the captions and hook (for example "Omo! See what she just did", "This one don go too far", "Na so??", "Wahala don start"). Never heavy pidgin, never hard words, never insult anyone. The title stays clear plain English with at most one pidgin word:
 - "start" and "end": seconds from the start of the movie (end - start between {MIN_LEN} and {MAX_LEN})
 - "title": short, curious, no spoilers of the very end, under 70 characters
@@ -426,6 +491,7 @@ The audience is NIGERIAN. For each moment write, in SIMPLE English a child can r
 - "captions": a list of {{"t": seconds from the start of the CLIP, "text": caption}} - about one new caption every 12 to 18 seconds, first one at t=0 (the hook). Each caption reacts to what is happening at that time. Short (under 55 characters), plain words, no hashtags.
 - "beats": a list of {{"t": seconds from the start of the CLIP, "face": one of {FACES}, "move": one of {MOVES}}} - the reaction man changes face every 3 to 6 seconds to match the scene (shock when something shocking is said, laugh when funny, angry when someone is wicked, sad when someone suffers). First beat at t=0. Use "punch" on a big shock, "shake" for disbelief, "pulse" for tension, "none" otherwise.
 - "why": one short sentence on why this moment is strong.
+- "score": a number from 1 to 10.
 Answer with JSON only: {{"moments": [ ... 3 items ... ]}}"""
 
 
@@ -445,6 +511,13 @@ def clean_moments(raw, total):
             if s < 150: s = 150
             if e > total - 150: e = total - 150
         if e - s < 60:
+            continue
+        try:
+            sc = float(m['score']) if m.get('score') is not None else None
+        except Exception:
+            sc = None
+        if sc is not None and sc < MIN_SCORE:
+            print(f'dropped a weak moment (score {sc:g})')
             continue
         if any(not (e <= o['start'] or s >= o['end']) for o in out):
             continue
@@ -509,7 +582,7 @@ _MAP = {'cands': None}
 
 def groq_in_pieces(tr, title, total, request, exclude=()):
     """map-reduce for the backup AI: 1) look at every part of the film and note the best scenes, 2) choose the best 3, 3) write the details of each one"""
-    want = request.strip() or 'the most gripping, emotional or shocking scenes'
+    want = request.strip() or 'the most gripping, emotional or shocking scenes with a strong hook'
     if _MAP['cands'] is None:
         parts = split_transcript(tr)
         print(f'groq: reading the film in {len(parts)} pieces')
@@ -518,6 +591,7 @@ def groq_in_pieces(tr, title, total, request, exclude=()):
                 f'Find up to 2 scenes in THIS part that match what the editor wants. A scene is one continuous stretch of {MIN_LEN} to {MAX_LEN} seconds. '
                 'Use the [minutes:seconds] times and give "start" and "end" in SECONDS from the start of the movie. '
                 '"score" is 1 to 10 for how well the scene matches what the editor wants (be strict: 8 or more only if it really matches). '
+                'The scene must start with a hook in its first 5 seconds (shout, accusation, slap, threat, shock, reveal or big laugh) and end with a payoff; skip walking, greetings, small talk and set-up scenes. '
                 'If nothing in this part matches, return an empty list. Answer with JSON only: {"scenes":[{"start":0,"end":0,"score":0,"title":"","summary":"one short line"}]}')
         for k, (a, b, text) in enumerate(parts, 1):
             try:
@@ -538,6 +612,10 @@ def groq_in_pieces(tr, title, total, request, exclude=()):
     cands = [c for c in _MAP['cands'] if not any(not (c['end'] <= x[0] or c['start'] >= x[1]) for x in exclude)]
     if not cands:
         raise RuntimeError('Groq found no matching scene in any piece of the film.')
+    strong = [c for c in cands if c['score'] >= MIN_SCORE]
+    if not strong:
+        raise RuntimeError(f'Groq found no strong hook scene (score {MIN_SCORE}+) in this film.')
+    cands = strong
     cands.sort(key=lambda c: -c['score'])
     top = cands[:14]
     picked = []
@@ -579,6 +657,7 @@ def groq_in_pieces(tr, title, total, request, exclude=()):
         except Exception as e:
             print('groq detail failed:', why(e)[:200]); m = {}
         m['start'], m['end'] = st, en
+        m['score'] = max(float(m.get('score') or 0), c['score'])
         m.setdefault('title', c['title'] or 'Nollywood moment')
         items.append(m)
         time.sleep(8)
@@ -800,8 +879,10 @@ def a_find():
     else:
         if not QUERY:
             raise RuntimeError('Tell me what film to look for, e.g. /newclip nollywood action revenge')
-        tell(f'🔎 Looking for a film: {QUERY}')
-        items = search_movies(QUERY)
+        tell((f'📅 Channel {SCHED_CH} time. ' if SCHED_CH else '') + f'🔎 Looking for a film: {QUERY}' + (f' (+ {EXTRA_QUERIES[0]})' if EXTRA_QUERIES else ''))
+        items = search_movies(QUERY, EXTRA_QUERIES)
+        if items:
+            items = by_views(items)
         if not items:
             raise RuntimeError('I found no full-length film for that search. Try other words, or send a YouTube link.')
         fresh = [i for i in items if i['id'] not in used] or items
@@ -815,6 +896,8 @@ def a_find():
         if t:
             tr, info = t, c
             break
+    if not tr and 'yoruba' in (QUERY or '').lower():
+        raise RuntimeError('None of the Yoruba films I checked has English subtitles (my ear is not good in Yoruba). Try again later or send me a link of a film with English captions.')
     if not tr:
         # no film with subtitles: listen to one ourselves (free, but slower)
         shorter = sorted([c for c in candidates if (c.get('duration') or 0) <= 105 * 60], key=lambda c: -c['views']) or candidates
@@ -833,6 +916,8 @@ def a_find():
         focus = (f'\nTHE OWNER ASKED FOR THIS KIND OF SCENE: "{QUERY}". All 3 moments must be this kind of scene. '
                  'Look for the scenes that match it best, even if other scenes are more dramatic. If the film has fewer than 3 such scenes, use the closest ones.\n')
         tell(f'🎯 Looking for: {QUERY}')
+    elif SCHED_CH:
+        focus = (f'\nTHIS VIDEO IS FOR A CHANNEL THAT WANTS: {FLAVOR[SCHED_CH]}. All moments must be this kind of scene. Only the strongest hook scenes.\n')
     parts = [{'text': f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{tr[:350000]}'}]
     full_text = f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT:\n{tr[:350000]}'
     short_text = f'MOVIE: {info["title"]} ({int(total // 60)} minutes){focus}\nTRANSCRIPT (shortened):\n{shrink_transcript(tr)}'
@@ -856,7 +941,7 @@ def a_find():
             if not told_backup['v']:
                 tell('ℹ️ Gemini is busy, so I let Groq (backup AI) read the film in pieces to find the moments.'); told_backup['v'] = True
             try:
-                raw = groq_in_pieces(tr, info['title'], total, QUERY if (URL and QUERY) else '', exclude)
+                raw = groq_in_pieces(tr, info['title'], total, QUERY if (URL and QUERY) else (FLAVOR[SCHED_CH] if SCHED_CH else ''), exclude)
             except Exception as qe:
                 errs.append(why(qe)[:300]); print('groq failed:', errs[-1])
         return raw
@@ -874,7 +959,7 @@ def a_find():
         need = 3 - len(moments)
         used = '; '.join(f'{int(m["start"])}-{int(m["end"])} s' for m in moments)
         extra = (f'\nYou already have {len(moments)} usable moment(s): {used or "none"}. Give {need} MORE moment(s) that do NOT overlap those. '
-                 f'Every moment must be {MIN_LEN} to {MAX_LEN} seconds long. Answer with a list that holds exactly {need} NEW moment(s).\n')
+                 f'Every moment must be {MIN_LEN} to {MAX_LEN} seconds long and must be a real hook scene (score {MIN_SCORE}+). If there are no more truly strong scenes, answer with fewer or an empty list. Answer with a list of at most {need} NEW moment(s).\n')
         raw2 = ask(extra, patient=60, exclude=[(m['start'], m['end']) for m in moments])
         if raw2 is None:
             break
@@ -886,7 +971,7 @@ def a_find():
     if len(moments) < 1:
         raise RuntimeError('The AI did not give usable moments. ' + (' | '.join(errs) or '') + ' Try again or send another link.')
     if len(moments) < 3:
-        tell(f'ℹ️ The AI found only {len(moments)} good moment(s) in this film.')
+        tell(f'ℹ️ Only {len(moments)} strong hook moment(s) in this film. I kept the best only, no weak ones.')
 
     job = {'id': JOB, 'url': url, 'movie': info, 'moments': moments, 'time': int(time.time())}
     sb_put_json(f'clips/{JOB}/job.json', job)
@@ -901,9 +986,10 @@ def a_find():
                 tell(f'{i}. {m["title"]}\n🪝 {m["hook"]}\n(preview video could not be sent)')
         except Exception as e:
             tell(f'{i}. {m["title"]} — preview failed: {why(e)}')
-    btn = [[{'text': f'✅ Make {i}', 'callback_data': f'clip_pick:{JOB}:{i}'} for i in range(1, len(moments) + 1)],
-           [{'text': '🗑 None of these', 'callback_data': f'clip_skip:{JOB}'}]]
-    tell('Which moment should I make into the Short?', btn)
+    sfx = f'_ch{CH}' if CH else ''
+    btn = [[{'text': f'✅ Make {i}', 'callback_data': f'clip_pick:{JOB}{sfx}:{i}'} for i in range(1, len(moments) + 1)],
+           [{'text': '🗑 None of these', 'callback_data': f'clip_skip:{JOB}{sfx}'}]]
+    tell((f'Channel {CH}: ' if CH else '') + 'Which moment should I make into the Short?', btn)
 
 
 def fit_size(path, limit_mb=44):
