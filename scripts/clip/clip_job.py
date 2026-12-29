@@ -872,6 +872,14 @@ def ensure_faces(needed, ch='B'):
 
 # ------------------------------------------------------------------ actions
 def a_find():
+    if SCHED_CH and clean(os.environ.get('SCHED_AUTO')):
+        # timer run: if this channel already started today (the first try worked), the backup try stays quiet
+        day = time.strftime('%Y-%m-%d', time.gmtime(time.time() + 3600))
+        mark = sb_json(f'clips/sched_{SCHED_CH}.json') or {}
+        if mark.get('day') == day:
+            print(f'channel {SCHED_CH} already started today, backup try stops here')
+            return
+        sb_put_json(f'clips/sched_{SCHED_CH}.json', {'day': day, 'time': int(time.time())})
     used = (sb_json('clips/used.json') or {}).get('ids', [])
     candidates = []
     if URL:
