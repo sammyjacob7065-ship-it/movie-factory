@@ -39,14 +39,6 @@ FLAVOR = {
     'B': 'a gripping dramatic scene: a betrayal, confrontation, slap, shocking reveal or twist',
     'C': 'a really FUNNY scene with a clear punchline or a hilarious reaction that makes people laugh out loud',
 }
-SCHEDULE_MODE = (clean(os.environ.get('SCHEDULE_MODE')) or 'hunt').lower()   # 'hunt' = the daily timers clip The Hunt Game Show; 'films' = the old niches
-HUNT_QUERIES = ['the hunt game show nons miraj', 'nons miraj pop the balloon or find love', 'hunt game show ladies edition nons miraj', 'hunt game show men edition nons miraj']
-HUNT_FOCUS = ('THIS IS A DATING GAME SHOW (The Hunt: pop the balloon or find love) with a group of people. Pick moments where something controversial or shocking happens that makes viewers argue in the comments: '
-              'a rejection, a shameless demand, a balloon being popped, a hot opinion about money, looks or love, a shocking confession, a savage comeback, a heated argument between several people. '
-              'It can be one person, two people or the whole group. The first 5 seconds must already hold the conflict, the hot topic or the shock. '
-              'End right after the reaction or punchline.')
-_HUNT = {'on': False}
-MIN_DUR = {'v': 40 * 60}
 MIN_VIEWS = 500000          # films below this are skipped (it drops to 200000, then to anything, only if nothing else is found)
 MIN_SCORE = 7               # a moment must score at least this (1 to 10) to be shown
 URL = clean(os.environ.get('URL'))
@@ -55,9 +47,7 @@ EXTRA_QUERIES = []
 if SCHED_CH and ACTION == 'find' and not URL:
     if not CH:
         CH = SCHED_CH
-    _pool = list(HUNT_QUERIES if SCHEDULE_MODE == 'hunt' else NICHES[SCHED_CH]); random.Random(time.strftime('%Y%m%d') + SCHED_CH).shuffle(_pool)
-    if SCHEDULE_MODE == 'hunt':
-        _HUNT['on'] = True; MIN_DUR['v'] = 12 * 60
+    _pool = list(NICHES[SCHED_CH]); random.Random(time.strftime('%Y%m%d') + SCHED_CH).shuffle(_pool)
     if not QUERY:
         QUERY = _pool[0]
     EXTRA_QUERIES = [q for q in _pool[1:2]]
@@ -79,7 +69,7 @@ GEMINI_MODEL = clean(os.environ.get('GEMINI_MODEL')) or 'gemini-3.8-flash'
 W = pathlib.Path(os.environ.get('WORKDIR') or 'clipwork'); W.mkdir(exist_ok=True)
 FACES = ['neutral', 'shock', 'laugh', 'angry', 'sad', 'confused', 'smirk']
 MOVES = ['none', 'punch', 'shake', 'pulse']
-MIN_LEN, MAX_LEN = 50, 150           # seconds per moment: the SCENE decides, it ends right after the payoff (never padded to a fixed length)
+MIN_LEN, MAX_LEN = 110, 180          # seconds per moment (about 2 to 3 minutes)
 
 
 # ------------------------------------------------------------------ telegram
@@ -313,7 +303,7 @@ def _parse_search(out):
         except ValueError:
             continue
         title = p[3]
-        if dur < MIN_DUR['v'] or dur > 4 * 3600 or re.search(r'trailer|teaser|review|reaction|scene\b', title, re.I):
+        if dur < 40 * 60 or dur > 4 * 3600 or re.search(r'trailer|teaser|review|reaction|scene\b', title, re.I):
             continue
         items.append({'id': p[0], 'duration': dur, 'views': views, 'title': title, 'channel': p[4]})
     return items
@@ -346,7 +336,7 @@ def movie_info(url):
 
 
 # ------------------------------------------------------------------ transcript
-def parse_json3(raw, bucket=5):
+def parse_json3(raw, bucket=10):
     """YouTube json3 captions -> list of (seconds, text) grouped every `bucket` seconds"""
     j = json.loads(raw)
     rows = {}
@@ -585,7 +575,7 @@ def groq(user_text, system, temp=0.6):
 
 MOMENT_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real movie clip (Nollywood, African or Hollywood films) with a silent man in a suit reacting on top.
 You are given a movie (transcript with [minutes:seconds] times, or the video itself). Find the 3 BEST moments for the clip.
-A moment is ONE continuous scene of {MIN_LEN} to {MAX_LEN} seconds. LET THE SCENE DECIDE THE LENGTH: it starts at the first line of the scene and ends right after the payoff lands (the laugh, the slap, the reveal, the reaction). NEVER stretch a short scene with filler or the next scene just to reach a length, and never cut in the middle of a sentence or a joke. Strong payoff means: a shock, a fight, a betrayal, a reveal, a slap, a confession, a twist.
+A moment is ONE continuous scene of {MIN_LEN} to {MAX_LEN} seconds with a clear start and a strong payoff: a shock, a fight, a betrayal, a reveal, a slap, a confession, a twist.
 The 3 moments must not overlap. Never use the first 3 minutes (intro) or the last 3 minutes (end credits).
 HARD RULES, HOOK MOMENTS ONLY. A scene is allowed ONLY if ALL of these are true:
 1. The first 5 seconds already grab the viewer: a shout, an accusation, a slap, a threat, a shocking line, a loud quarrel, a reveal. No slow build-up, no greetings.
@@ -614,13 +604,13 @@ def clean_moments(raw, total):
             s = float(m['start']); e = float(m['end'])
         except Exception:
             continue
-        if e - s > MAX_LEN + 30:
-            e = s + MAX_LEN                      # far too long: keep the start (where the hook is), trim the tail
+        if e - s < MIN_LEN - 20 or e - s > MAX_LEN + 30:
+            e = s + min(MAX_LEN, max(MIN_LEN, e - s))
         s = max(0, s)
         if total:
             if s < 150: s = 150
             if e > total - 150: e = total - 150
-        if e - s < 40:
+        if e - s < 60:
             continue
         try:
             sc = float(m['score']) if m.get('score') is not None else None
@@ -752,6 +742,8 @@ def groq_in_pieces(tr, title, total, request, exclude=()):
     items = []
     for c in picked:
         st, en = c['start'], c['end']
+        if en - st < MIN_LEN:
+            en = st + MIN_LEN
         if en - st > MAX_LEN:
             en = st + MAX_LEN
         seg = '\n'.join(ln for ln in lines if (_ts(ln) is not None and st - 15 <= _ts(ln) <= en + 15))
@@ -980,95 +972,6 @@ def ensure_faces(needed, ch='B'):
 
 
 # ------------------------------------------------------------------ actions
-JUDGE_SYSTEM = """You are a STRICT editor of viral Shorts. You get candidate clips. For each one you see the exact transcript lines (seconds from the start of the film | words) from 15 seconds before its start to 15 seconds after its end.
-Decide for each clip: KEEP or DROP.
-DROP it if ANY of these is true: the first 5 seconds have no shout, quarrel, shock, accusation, demand, confession or joke; most of it is small talk, greetings, explanation or filler; nothing happens at the end (no payoff: laugh, slap, reveal, comeback, reaction); it would confuse someone who has not seen the film; the wanted kind of scene (given below) is not really there.
-If you KEEP it, fix its edges: "start" = the second where the hook line begins (at most 2 seconds before it, at the beginning of a sentence), "end" = right after the payoff line finishes (at most 3 seconds after it, at the end of a sentence). Cut off any boring lead-in and any tail after the payoff. Use only seconds that exist in the lines you were given.
-Answer with JSON only: {"verdicts": [{"id": 1, "keep": true, "start": 412, "end": 497, "reason": "short reason"}, ...]}"""
-
-
-def _tr_rows(tr):
-    rows = []
-    for ln in tr.splitlines():
-        m = re.match(r'^\[(\d+):(\d\d)\]\s*(.*)$', ln)
-        if m:
-            rows.append((int(m.group(1)) * 60 + int(m.group(2)), m.group(3)))
-    return rows
-
-
-def _shift_moment(m, ns, ne):
-    d = ns - m['start']; L = ne - ns
-    caps = [{'t': round(c['t'] - d, 2), 'text': c['text']} for c in m['captions'] if 0 <= c['t'] - d < L]
-    if not caps or caps[0]['t'] > 1:
-        caps.insert(0, {'t': 0, 'text': m['hook'] or 'WAIT FOR IT...'})
-    beats = [{'t': round(b['t'] - d, 2), 'face': b['face'], 'move': b['move']} for b in m['beats'] if 0 <= b['t'] - d < L]
-    if not beats or beats[0]['t'] > 0.5:
-        beats.insert(0, {'t': 0, 'face': 'neutral', 'move': 'none'})
-    out = dict(m); out.update({'start': round(ns, 1), 'end': round(ne, 1), 'captions': caps, 'beats': beats})
-    return out
-
-
-_JUDGED = {}
-
-
-def judge_moments(tr, moments, wanted=''):
-    """second, independent check: the AI that picked a scene also scored it itself, which is too kind.
-    A strict editor now reads the exact lines of each scene, drops the ones with no hook or no payoff and fixes the cut points to sentence edges."""
-    rows = _tr_rows(tr)
-    todo = [m for m in moments if (int(m['start']), int(m['end'])) not in _JUDGED]
-    if todo and rows:
-        blocks = []
-        for i, m in enumerate(todo, 1):
-            a, b = m['start'] - 15, m['end'] + 15
-            lines = '\n'.join(f'{t} | {x}' for t, x in rows if a <= t <= b)
-            blocks.append(f'CLIP {i}: currently {int(m["start"])} to {int(m["end"])} seconds\n{lines}')
-        text = (f'THE WANTED KIND OF SCENE: {wanted or "a strong hook scene with a payoff"}\n\n' + '\n\n'.join(blocks))
-        verdicts = None
-        for fn in (lambda: gemini([{'text': text}], JUDGE_SYSTEM, temp=0.2), lambda: groq(text, JUDGE_SYSTEM, temp=0.2) if GROQ_KEYS else None):
-            try:
-                r = fn()
-                if r:
-                    verdicts = r.get('verdicts') if isinstance(r, dict) else r
-                    if verdicts:
-                        break
-            except Exception as e:
-                print('judge failed:', str(e)[:160])
-        by_id = {}
-        for v in verdicts or []:
-            try:
-                by_id[int(v.get('id'))] = v
-            except Exception:
-                pass
-        for i, m in enumerate(todo, 1):
-            key = (int(m['start']), int(m['end']))
-            v = by_id.get(i)
-            if v is None:
-                _JUDGED[key] = m                      # the judge could not answer: keep the scene as it is
-                continue
-            if not v.get('keep'):
-                print(f'judge dropped {key}: {str(v.get("reason"))[:120]}')
-                _JUDGED[key] = None
-                continue
-            try:
-                ns, ne = float(v['start']), float(v['end'])
-            except Exception:
-                _JUDGED[key] = m; continue
-            ns, ne = max(ns, m['start'] - 15), min(ne, m['end'] + 15)
-            if ne - ns < 35 or ne - ns > MAX_LEN + 30 or ne <= ns:
-                _JUDGED[key] = m; continue            # the edges look wrong: keep the original edges
-            print(f'judge kept {key} -> {int(ns)} to {int(ne)}: {str(v.get("reason"))[:100]}')
-            _JUDGED[key] = _shift_moment(m, ns, ne)
-    elif todo:
-        for m in todo:
-            _JUDGED[(int(m['start']), int(m['end']))] = m
-    out = []
-    for m in moments:
-        j = _JUDGED.get((int(m['start']), int(m['end'])))
-        if j and not any(not (j['end'] <= o['start'] or j['start'] >= o['end']) for o in out):
-            out.append(j)
-    return out
-
-
 def a_find():
     if SCHED_CH and clean(os.environ.get('SCHED_AUTO')):
         # timer run: if this channel already started today (the first try worked), the backup try stays quiet
@@ -1087,16 +990,12 @@ def a_find():
             raise RuntimeError('Tell me what film to look for, e.g. /newclip nollywood action revenge')
         tell((f'📅 Channel {SCHED_CH} time. ' if SCHED_CH else '') + f'🔎 Looking for a film: {QUERY}' + (f' (+ {EXTRA_QUERIES[0]})' if EXTRA_QUERIES else ''))
         items = search_movies(QUERY, EXTRA_QUERIES)
-        if _HUNT['on']:
-            items = [i for i in items if re.search(r'miraj|hunt game', i['channel'] or '', re.I)]
-            if not items:
-                raise RuntimeError('I could not find The Hunt Game Show episodes for this search. Send a link of an episode instead.')
-        elif items:
+        if items:
             items = by_views(items)
         if not items:
             raise RuntimeError('I found no full-length film for that search. Try other words, or send a YouTube link.')
         fresh = [i for i in items if i['id'] not in used] or items
-        top = sorted(fresh, key=lambda i: -i['views'])[:(30 if _HUNT['on'] else 16)]
+        top = sorted(fresh, key=lambda i: -i['views'])[:16]
         random.shuffle(top)
         candidates = top[:12]
     tr, info = None, None
@@ -1121,15 +1020,8 @@ def a_find():
     total = info.get('duration') or 0
     vid = info['id']
     tell(f'🎬 Film: {info["title"]} ({info["channel"]}, {int(total // 60)} min). Reading it to find the 3 best moments...')
-    if re.search(r'miraj|hunt game', info.get('channel') or '', re.I) or re.search(r'pop the balloon|hunt game', info.get('title') or '', re.I):
-        _HUNT['on'] = True
     focus = ''
-    if _HUNT['on']:
-        focus = '\n' + HUNT_FOCUS + '\n'
-        if URL and QUERY:
-            focus += f'The owner also asked for: "{QUERY}".\n'
-        tell('🎯 The Hunt Game Show: I look for the moments that make people take sides.')
-    elif URL and QUERY:
+    if URL and QUERY:
         focus = (f'\nTHE OWNER ASKED FOR THIS KIND OF SCENE: "{QUERY}". All 3 moments must be this kind of scene. '
                  'Look for the scenes that match it best, even if other scenes are more dramatic. If the film has fewer than 3 such scenes, use the closest ones.\n')
         tell(f'🎯 Looking for: {QUERY}')
@@ -1158,7 +1050,7 @@ def a_find():
             if not told_backup['v']:
                 tell('ℹ️ Gemini is busy, so I let Groq (backup AI) read the film in pieces to find the moments.'); told_backup['v'] = True
             try:
-                raw = groq_in_pieces(tr, info['title'], total, (HUNT_FOCUS if _HUNT['on'] else (QUERY if (URL and QUERY) else (FLAVOR[SCHED_CH] if SCHED_CH else ''))), exclude)
+                raw = groq_in_pieces(tr, info['title'], total, QUERY if (URL and QUERY) else (FLAVOR[SCHED_CH] if SCHED_CH else ''), exclude)
             except Exception as qe:
                 errs.append(why(qe)[:300]); print('groq failed:', errs[-1])
         return raw
@@ -1167,11 +1059,8 @@ def a_find():
     if raw is None:
         raise RuntimeError('No AI could read the film. ' + ' | '.join(errs) + ('' if GROQ_KEYS else ' (GROQ_KEYS secret is empty.)'))
     n_raw = len((raw.get('moments') if isinstance(raw, dict) else raw) or [])
-    wanted_txt = HUNT_FOCUS if _HUNT['on'] else (QUERY if (URL and QUERY) else (FLAVOR[SCHED_CH] if SCHED_CH else ''))
     moments = clean_moments(raw, total)
     print(f'AI gave {n_raw} moments, {len(moments)} usable')
-    moments = judge_moments(tr, moments, wanted_txt)
-    print(f'after the strict check: {len(moments)} kept')
     all_items = list((raw.get('moments') if isinstance(raw, dict) else raw) or [])
     for attempt in range(4):
         if len(moments) >= 3:
@@ -1184,7 +1073,7 @@ def a_find():
         if raw2 is None:
             break
         all_items += list((raw2.get('moments') if isinstance(raw2, dict) else raw2) or [])
-        more = judge_moments(tr, clean_moments({'moments': all_items}, total), wanted_txt)
+        more = clean_moments({'moments': all_items}, total)
         print(f'retry {attempt + 1}: asked for {need} more, now {len(more)} usable')
         if len(more) > len(moments):
             moments = more
@@ -1193,7 +1082,7 @@ def a_find():
     if len(moments) < 3:
         tell(f'ℹ️ Only {len(moments)} strong hook moment(s) in this film. I kept the best only, no weak ones.')
 
-    job = {'id': JOB, 'url': url, 'movie': info, 'moments': moments, 'hunt': _HUNT['on'], 'time': int(time.time())}
+    job = {'id': JOB, 'url': url, 'movie': info, 'moments': moments, 'time': int(time.time())}
     sb_put_json(f'clips/{JOB}/job.json', job)
     sb_put_json('clips/used.json', {'ids': (used + [vid])[-60:]})
 
@@ -1237,18 +1126,6 @@ def fit_size(path, limit_mb=44):
     return small
 
 
-def with_outro(caps, L):
-    """every clip ends with the caption PLEASE SUBSCRIBE FOR MORE in its last 4 seconds. The caption before it (for the Hunt: the
-    'who is wrong?' question) keeps its place and stays up until the outro starts."""
-    caps = [dict(c) for c in caps]
-    if caps and caps[-1]['t'] > L - 9:
-        prev = caps[-2]['t'] if len(caps) > 1 else -3
-        caps[-1]['t'] = round(max(prev + 3, L - 9, 0), 2)
-    caps = [c for c in caps if c['t'] < L - 5 and 'SUBSCRIBE' not in c['text'].upper()]
-    caps.append({'t': round(max(L - 4.0, 0), 2), 'text': 'PLEASE SUBSCRIBE FOR MORE'})
-    return caps
-
-
 def a_make():
     job = sb_json(f'clips/{JOB}/job.json')
     if not job:
@@ -1267,7 +1144,7 @@ def a_make():
         tell(f'ℹ️ YouTube only gave me {cut_section.got}p for this clip, so the picture will be a bit soft.')
     plan = {'movie': os.path.abspath(movie), 'faces': {k: os.path.abspath(v) for k, v in faces.items()}, 'title': m['title'],
             'movie_title': short_tag_title(clean_movie_title(job['movie'].get('title'))),
-            'captions': with_outro(m['captions'], m['end'] - m['start']), 'beats': m['beats'], 'fill': 'crop'}
+            'captions': m['captions'], 'beats': m['beats'], 'fill': 'crop'}
     pj = W / 'plan.json'; pj.write_text(json.dumps(plan))
     out = str(W / 'final.mp4')
     run_cmd([sys.executable, str(HERE / 'assemble_clip.py'), str(pj), out], timeout=2400)
@@ -1333,18 +1210,12 @@ def a_post():
     if not yt_url or not yt_token:
         raise RuntimeError(f'No upload address or token for channel {ch}. Add the GitHub secret CHANNELS.')
     yt_title = (clean_movie_title(mm.get('movie_title')) or mm['title'])
-    desc = (f'{mm["hook"]}\n\n🎬 {mm["movie_title"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n' + ('What do you think? Tell us in the comments 👇\n\n' if job.get('hunt') else '') + f'#moviegist #movieclips #nollywood #hollywood #shorts')
+    desc = (f'{mm["hook"]}\n\n🎬 {mm["movie_title"]}\n\nClip from the movie "{mm["movie_title"]}". Watch the full film on its original channel.\n\n#moviegist #movieclips #nollywood #hollywood #shorts')
     r = requests.post(yt_url, headers={'x-api-token': yt_token, 'Content-Type': 'application/json'},
                       json={'video_url': public_url(f'clips/{JOB}/final.mp4'), 'title': (yt_title + ' #shorts')[:100], 'description': desc,
                             'privacy': YT_PRIVACY, 'thumbnail_url': None}, timeout=900)
     if r.status_code < 300:
-        link = ''
-        try:
-            rj = r.json()
-            link = rj.get('video_url') or (f"https://youtube.com/watch?v={rj['video_id']}" if rj.get('video_id') else '')
-        except Exception:
-            pass
-        tell(f'✅ Channel {ch}: "{yt_title}" is on YouTube.\n' + (link or r.text[:200]))
+        tell(f'✅ Channel {ch}: "{yt_title}" is on YouTube.\n{r.text[:200]}')
         sb_delete([f'clips/{JOB}/job.json', f'clips/{JOB}/final.mp4'])
     else:
         tell(f'⚠️ The YouTube upload failed ({r.status_code}): {r.text[:300]}\nThe video is still saved. Press Post again to retry.',
