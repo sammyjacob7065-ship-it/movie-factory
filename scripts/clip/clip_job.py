@@ -32,12 +32,12 @@ if SCHED_CH not in ('A', 'B', 'C'):
 NICHES = {      # what each channel looks for when the timer starts it (one is chosen per day, two are searched together)
     'A': ['yoruba movie latest', 'yoruba drama', 'yoruba love betrayal', 'yoruba family wahala', 'yoruba revenge'],
     'B': ['nollywood drama revenge', 'nollywood betrayal marriage', 'nigerian movie family secrets', 'nollywood rich vs poor', 'nollywood love triangle'],
-    'C': ['nollywood comedy', 'nigerian comedy movie', 'nollywood funny family', 'nollywood comedy drama', 'nigerian funny movie'],
+    'C': ['nollywood comedy english', 'nigerian comedy movie english', 'nollywood funny family english', 'english nollywood comedy full movie', 'nigerian funny movie english'],
 }
 FLAVOR = {
     'A': 'a strong dramatic Yoruba film scene: a fight, accusation, betrayal, curse, slap or shocking reveal',
     'B': 'a gripping dramatic scene: a betrayal, confrontation, slap, shocking reveal or twist',
-    'C': 'a really FUNNY scene with a clear punchline or a hilarious reaction that makes people laugh out loud',
+    'C': 'a really FUNNY scene in an ENGLISH-language film (not Yoruba, Igbo or Hausa) with a clear punchline or a hilarious reaction that makes people laugh out loud',
 }
 SCHEDULE_MODE = (clean(os.environ.get('SCHEDULE_MODE')) or 'auto').lower()
 # 'auto' (default): timers before 2 pm Lagos time clip The Hunt Game Show, timers after 2 pm clip Nollywood comedy films, on every channel.
@@ -618,7 +618,7 @@ The audience is NIGERIAN. For each moment write, in SIMPLE English a child can r
 Answer with JSON only: {{"moments": [ ... 3 items ... ]}}"""
 
 
-def clean_moments(raw, total):
+def clean_moments(raw, total, manual=False):
     """validate Gemini's answer: clamp times, drop overlaps, fix beats and captions"""
     items = raw.get('moments') if isinstance(raw, dict) else raw
     out = []
@@ -627,22 +627,22 @@ def clean_moments(raw, total):
             s = float(m['start']); e = float(m['end'])
         except Exception:
             continue
-        if e - s > MAX_LEN + 30:
+        if not manual and e - s > MAX_LEN + 30:
             e = s + MAX_LEN                      # far too long: keep the start (where the hook is), trim the tail
         s = max(0, s)
-        if total:
+        if total and not manual:
             if s < 150: s = 150
             if e > total - 150: e = total - 150
-        if e - s < 40:
+        if e - s < (8 if manual else 40):
             continue
         try:
             sc = float(m['score']) if m.get('score') is not None else None
         except Exception:
             sc = None
-        if sc is not None and sc < MIN_SCORE:
+        if sc is not None and sc < MIN_SCORE and not manual:
             print(f'dropped a weak moment (score {sc:g})')
             continue
-        if any(not (e <= o['start'] or s >= o['end']) for o in out):
+        if not manual and any(not (e <= o['start'] or s >= o['end']) for o in out):
             continue
         L = e - s
         beats = []
@@ -1120,6 +1120,11 @@ def a_find():
             raise RuntimeError('Tell me what film to look for, e.g. /newclip nollywood action revenge')
         tell((f'📅 Channel {SCHED_CH} time. ' if SCHED_CH else '') + f'🔎 Looking for a film: {QUERY}' + (f' (+ {EXTRA_QUERIES[0]})' if EXTRA_QUERIES else ''))
         items = search_movies(QUERY, EXTRA_QUERIES)
+        if SCHED_CH and SCHEDULE_MODE == 'comedy' and not _HUNT['on']:
+            # comedy timers: English-language films only (no Yoruba, Igbo, Hausa)
+            eng = [i for i in items if not re.search(r'yoruba|yorùbá|igbo|hausa|ibibio|efik|edo movie|benin', f"{i['title']} {i['channel'] or ''}", re.I)]
+            print(f'English filter: {len(items)} films -> {len(eng)}')
+            items = eng
         if _HUNT['on']:
             items = [i for i in items if re.search(r'miraj|hunt game', i['channel'] or '', re.I)]
             if not items:
@@ -1156,6 +1161,14 @@ def a_find():
     tell(f'🎬 Film: {info["title"]} ({info["channel"]}, {int(total // 60)} min). Reading it to find the 3 best moments...')
     if re.search(r'miraj|hunt game', info.get('channel') or '', re.I) or re.search(r'pop the balloon|hunt game', info.get('title') or '', re.I):
         _HUNT['on'] = True
+    ranges = parse_ranges(QUERY) if URL else []
+    if ranges:
+        tell(f'✂️ I will cut exactly the time(s) you gave me: ' + ', '.join(f'{a // 60}:{a % 60:02d} to {b // 60}:{b % 60:02d}' for a, b in ranges) + '. No AI guessing of the cut.')
+        moments = manual_moments(tr, info, ranges, total)
+        if not moments:
+            raise RuntimeError('I could not use those times. Write them like 09:23 to 10:07 (minutes:seconds) after the link.')
+        send_previews(url, info, moments, used, vid)
+        return
     focus = ''
     if _HUNT['on']:
         focus = '\n' + HUNT_FOCUS + '\n'
@@ -1230,6 +1243,78 @@ def a_find():
     if len(moments) < 3:
         tell(f'ℹ️ Only {len(moments)} strong hook moment(s) in this film. I kept the best only, no weak ones.')
 
+    send_previews(url, info, moments, used, vid)
+
+
+SHORTS_MAX = 180        # a YouTube Short can be 3 minutes at most
+TIME_RE = r'(\d{1,2}(?::\d{2}){1,2})'
+RANGE_RE = re.compile(TIME_RE + r'\s*(?:-|–|—|to|till|until|->)\s*' + TIME_RE, re.I)
+
+
+def _secs(t):
+    p = [int(x) for x in t.split(':')]
+    return p[0] * 3600 + p[1] * 60 + p[2] if len(p) == 3 else p[0] * 60 + p[1]
+
+
+def parse_ranges(text):
+    """the owner can write times next to the link, e.g. 09:23 to 10:07 (minutes:seconds). Returns [(start, end), ...]"""
+    out = []
+    for a, b in RANGE_RE.findall(text or ''):
+        s, e = _secs(a), _secs(b)
+        if e > s:
+            out.append((s, e))
+    return out[:3]
+
+
+MANUAL_SYSTEM = f"""You are the editor of a YouTube Shorts channel that shows a real movie clip with a silent man in a suit reacting on top.
+The owner already CHOSE the exact scene. Do NOT change its times. You are given the subtitles of that scene with [minutes:seconds] times (the scene starts at 0:00 of the clip, but the subtitle times are from the start of the movie).
+The audience is NIGERIAN: write in SIMPLE English a child can read, with a LIGHT Nigerian pidgin flavour in captions and hook (for example "Omo! See what she just did", "Na so??"). Never heavy pidgin, no hard words. The film can be a comedy: Nigerian humour often sits in the way people talk, so read the lines carefully and point at the funny line.
+Answer with JSON only: {{"title": "short curious title under 70 characters", "hook": "first caption under 60 characters that matches the first 10 seconds",
+"captions": [{{"t": seconds from the start of the CLIP, "text": "caption under 55 characters"}}] (about one every 12 to 18 seconds, first at t=0),
+"beats": [{{"t": seconds from the start of the CLIP, "face": one of {FACES}, "move": one of {MOVES}}}] (change face every 3 to 6 seconds to match the scene, first at t=0),
+"why": "one short sentence on why this scene works"}}"""
+
+
+def manual_moments(tr, info, ranges, total):
+    """build moments from the owner's own times. The AI only writes the title, captions and reactions; the times stay exactly as the owner gave them."""
+    out = []
+    for (s, e) in ranges:
+        if total and s >= total:
+            tell(f'⚠️ {s // 60}:{s % 60:02d} is after the end of the film ({int(total // 60)} min). Skipped.')
+            continue
+        if total and e > total:
+            e = int(total)
+        if e - s > SHORTS_MAX:
+            tell(f'✂️ {s // 60}:{s % 60:02d} to {e // 60}:{e % 60:02d} is longer than 3 minutes. A Short can only be 3 minutes, so I cut it at {(s + SHORTS_MAX) // 60}:{(s + SHORTS_MAX) % 60:02d}.')
+            e = s + SHORTS_MAX
+        if e - s < 8:
+            tell('⚠️ That time range is too short to make a clip. Skipped.')
+            continue
+        lines = [ln for ln in tr.splitlines() if ln.strip() and (_ts(ln) is not None) and s - 2 <= _ts(ln) <= e + 2]
+        text = '\n'.join(lines)[:30000] or '(no subtitles in this part)'
+        user = f'MOVIE: {info["title"]}\nTHE SCENE: {s // 60}:{s % 60:02d} to {e // 60}:{e % 60:02d} ({e - s} seconds long)\nSUBTITLES OF THE SCENE:\n{text}'
+        raw = None
+        if GEM_DOWN['n'] < 2 or not GROQ_KEYS:
+            try:
+                raw = gemini([{'text': user}], MANUAL_SYSTEM)
+            except Exception as ge:
+                print('gemini failed (manual):', str(ge)[:200])
+        if raw is None and GROQ_KEYS:
+            try:
+                raw = groq(user, MANUAL_SYSTEM, temp=0.5)
+            except Exception as qe:
+                print('groq failed (manual):', why(qe)[:200])
+        if isinstance(raw, list):
+            raw = raw[0] if raw else {}
+        if not isinstance(raw, dict):
+            raw = {}
+            tell('ℹ️ The AI is busy, so I used a simple caption. Your times are exact.')
+        m = clean_moments({'moments': [dict(raw, start=s, end=e)]}, 0, manual=True)
+        out.append(m[0])
+    return out
+
+
+def send_previews(url, info, moments, used, vid):
     job = {'id': JOB, 'url': url, 'movie': info, 'moments': moments, 'hunt': _HUNT['on'], 'time': int(time.time())}
     sb_put_json(f'clips/{JOB}/job.json', job)
     sb_put_json('clips/used.json', {'ids': (used + [vid])[-60:]})
