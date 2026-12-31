@@ -1144,6 +1144,10 @@ def a_find():
         if t:
             tr, info = t, c
             break
+    if not tr and URL and parse_ranges(QUERY):
+        # the owner gave exact times: no need to listen to the whole video, simple captions are fine
+        tr, info = '\n', candidates[0]
+        tell('ℹ️ This video has no subtitles, so I will use simple captions. Your times stay exact.')
     if not tr and 'yoruba' in (QUERY or '').lower():
         raise RuntimeError('None of the Yoruba films I checked has English subtitles (my ear is not good in Yoruba). Try again later or send me a link of a film with English captions.')
     if not tr:
