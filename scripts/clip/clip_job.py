@@ -39,7 +39,7 @@ FLAVOR = {
     'B': 'a gripping dramatic scene: a betrayal, confrontation, slap, shocking reveal or twist',
     'C': 'a really FUNNY scene in an ENGLISH-language film (not Yoruba, Igbo or Hausa) with a clear punchline or a hilarious reaction that makes people laugh out loud',
 }
-SCHEDULE_MODE = (clean(os.environ.get('SCHEDULE_MODE')) or 'auto').lower()
+SCHEDULE_MODE = (clean(os.environ.get('SCHEDULE_MODE')) or 'comedy').lower()   # comedy = English Nollywood comedy films (default); hunt; films; auto = Hunt before 2 pm Lagos, comedy after
 # 'auto' (default): timers before 2 pm Lagos time clip The Hunt Game Show, timers after 2 pm clip Nollywood comedy films, on every channel.
 # 'hunt' / 'comedy' force one of them all day; 'films' = each channel's own old niche (A Yoruba, B drama, C comedy).
 if SCHEDULE_MODE == 'auto':
@@ -92,7 +92,7 @@ GEMINI_MODEL = clean(os.environ.get('GEMINI_MODEL')) or 'gemini-3.8-flash'
 W = pathlib.Path(os.environ.get('WORKDIR') or 'clipwork'); W.mkdir(exist_ok=True)
 FACES = ['neutral', 'shock', 'laugh', 'angry', 'sad', 'confused', 'smirk']
 MOVES = ['none', 'punch', 'shake', 'pulse']
-MIN_LEN, MAX_LEN = 50, 150           # seconds per moment: the SCENE decides, it ends right after the payoff (never padded to a fixed length)
+MIN_LEN, MAX_LEN = 90, 175           # seconds per moment: the SCENE decides, it ends right after the payoff (never padded to a fixed length)
 
 
 # ------------------------------------------------------------------ telegram
@@ -633,7 +633,7 @@ def clean_moments(raw, total, manual=False):
         if total and not manual:
             if s < 150: s = 150
             if e > total - 150: e = total - 150
-        if e - s < (8 if manual else 40):
+        if e - s < (8 if manual else 75):
             continue
         try:
             sc = float(m['score']) if m.get('score') is not None else None
@@ -1111,6 +1111,8 @@ def a_find():
             print(f'channel {SCHED_CH} already started today, backup try stops here')
             return
         sb_put_json(f'clips/sched_{SCHED_CH}.json', {'day': day, 'time': int(time.time())})
+    if SCHED_CH and not URL:
+        tell(f'🗓 Channel {SCHED_CH} timer: mode = {SCHEDULE_MODE.upper()}, searching "{QUERY}"')
     used = (sb_json('clips/used.json') or {}).get('ids', [])
     candidates = []
     if URL:
